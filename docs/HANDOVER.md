@@ -27,44 +27,24 @@ Done 2026-11-27:
   round-trips except 1 byte (the project-info flag is written as `Chr(Byte(..))`, the spec said ASCII `0`/`1`).
   Scores: spec accuracy 8/10, implementation 7/10. Time: dirty side about 2 h, clean side about 6 min.
 
+- Fix list of the reconstruction run: all 10 items done or closed with evidence; see the sections "Recon fixes
+  (server side)", "Recon fixes (Delphi)", "Recon fixes 4 and 5 (Delphi)", "Delphi open items: ordered compares,
+  parent locals", "Open points closed (server side)", "Open points closed (Delphi)", "Elicitation in the 2026-07-28
+  protocol" and "Codex trust for the clean folder" at the end of this file.
+- Reconstruction run 2 (2026-11-28, same feature, new agents, after the fixes; the dirty side also had the real
+  sample `DrawingExamples.tsp`): claims 155 of 163 correct (95.1%; run 1 93.7%), 6 partly, 2 wrong (both marked as
+  guesses), 23/23 vectors right, map export 72/72 and import 216/216; the real sample round-trips except the
+  antialias byte (the `aaN` global is unnamed). Spec 9/10 (run 1 8/10), implementation 8/10 (7/10). Dirty side about
+  45 min (run 1 about 2 h 10 min). The run-1 flag error is gone.
+
 Next (in this order):
-- Done: real session check. Headless Claude Code 2.1.332 in a clean folder: the guard hook blocks a Bash read of
-  the dirty folder (exit 2) and lets `ls specs` run. Elicitation: see "Elicitation in the 2026-07-28 protocol"
-  (fixed; accept and decline checked with Claude Code through an `Elicitation` hook and with an SDK stdio client).
-- Fixes from the reconstruction run (friction seen by the dirty agent; the first 3 caused the spec errors):
-  1. Delphi `function`: register-passed arguments of RTL calls (`SetLength`, `Copy`, `Delete`, `Pos`, `LStrCmp`,
-     `Chr`) are lost; nested procedures show as `FUN_` with a fake frame parameter.
-  2. Core RTL string helpers stay unnamed (assign, `Delete`, `Copy`, `Length`, compare, `DynArraySetLength`; one
-     has 293 callers).
-  3. `function` C view has no size cut (one handler about 12k tokens against the 2000 default).
-  4. No tool maps a form field offset (`TMainForm+0x4a0`) to its component; `delphi_forms` / `delphi_events` show no
-     property values (`SaveDialog.Filter`).
-  5. `delphi_events` handler names do not reach `callgraph`, `xrefs` and `search` (they keep `FUN_`).
-  6. `search "BlockWrite"` finds nothing while `xrefs` resolves `System.@BlockWrite`.
-  7. `overview` says the `delphi_*` set is off in the profile while the tools work.
-  8. `spec_write` code filter: false positive on a table row with "import ... from".
-  9. `record_guess` / `hexdump` refuse files outside the program folder and `dirty\work`; `record_guess` gives no
-     sign of a chunk size field that does not match the data.
-  10. One batch of 7 `spec_write` calls took over 2 min (not reproduced); `project_create` binds the session dirty
-      without a fact line.
-Recon fixes (server side), 2026-11-27 (items 3, 6-10):
-- 6 fixed: `search` also matches the library name (IDR/sigdb/WARP display name, `libnames.labels`) of a function
-  that is still `FUN_` in the index; line `function System.@BlockWrite 0x... (library name)`
-  (`core._library_name_hits`; test in `tests/test_libnames.py`). FTS itself tokenises `@` and `.` fine.
-- 7 fixed (text): `overview` says `not exposed by this server's config: ...` instead of `off in this profile`; the
-  list is exactly `config.tools`. The reported "tools work" case was not reproduced (direct `registry.call` does not
-  check `config.tools`; the MCP server only advertises `config.tools`). Open: confirm which config that server had.
-- 8 fixed: a table cell such as `import description` no longer counts as Python (`specfilter`); whole-line
-  `import os`, `from x import y` and backticked cells stay refused (`tests/test_specs.py`).
-- 9: the limit is by design (DESIGN 1258); the error now reads `outside_project: '<path>' is outside the allowed
-  folders: <program folder>, <dirty\work>.`. Open: `record_guess` has only format-specific detectors (PGP, PREG,
-  delimited, offset tables, class files), no generic tagged-chunk walker, so a lying size field has no fact line.
-- 10: `project_create` adds `session bound dirty by project_create; the role is locked for this session`
-  (`tests/test_roles.py`). Slow `spec_write` batch: no cause in the code (queries are indexed, one short transaction);
-  likely a write-lock wait on the index while the background indexer or decompile pass writes. Open, not reproduced.
-- 3 not changed: `function` already cuts at `function_budget` (default 10000 tokens by DESIGN section 6, not the 2000
-  `token_budget`) with `lines N-M of T` header and a cursor, and outlines above it. About 12k real tokens against
-  the 10000 estimate (chars/3.5) is the estimator, not a missing cut. Open: lower `function_budget` default if wanted.
+- Run 2 friction (in progress): `function` on data created a function; `hexdump` by program address;
+  `delphi_forms` cuts long values; spec filter refuses synthetic hex vectors; unbound error after a restart.
+- Decompiler: record base register lost in the tile-set reader (`uRam000000xx`), Delphi exception handler blocks
+  missing from `function`, the parent of a nested procedure ignores writes to its locals, field names for record
+  types (not only form classes), names for Delphi globals (the antialias variable).
+- Wiki: describe the changes of 2026-11-27/28 (elicitation eras, Codex trust, Delphi labels and property values,
+  handler names, RTL rules, `record_guess` chunk walker, token estimate).
 Test policy: one regression test per real fix; run the test files of the changed modules; the full suite only for
 merges, schema or version-key changes, shared core modules and releases (CI runs it on every push). Real-data checks:
 `pytest -q -m realdata --realdata` (3 open-source targets, about 6 min).
