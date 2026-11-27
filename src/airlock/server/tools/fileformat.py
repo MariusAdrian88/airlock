@@ -168,12 +168,60 @@ def ole_streams(ctx: ServerContext, path: str = "", stream: str = "", cursor: st
     return _page(ctx, lines, "ole_streams", args, cursor, budget)
 
 
-@tool("hexdump", "Hexdump bytes of a file or an OLE stream, 16 per line with ASCII.")
+def _address_dump(ctx: ServerContext, address: str, binary: str, offset: int, length: int, args: dict,
+                  budget: int) -> str:
+    """Bytes at a program address (``0x..``, a function or label name) of an analysed PE image, with the address
+    column. Initialised data (tables, records, globals) is read from the stored copy; the section's virtual tail
+    reads as zeros."""
+    from airlock.server import targets as tg
+    from airlock.server.cpp import Image
+    from airlock.server.selectors import fmt_addr, parse_address
+
+    tr = tg.resolve_target(ctx, binary, address, (tg.FUNCTION, tg.ADDRESS), create=False)
+    if isinstance(tr, str):
+        return tr
+    if isinstance(tr, tg.FunctionTarget):
+        bd, value = tr.bound, tr.fn.entry
+        pa = parse_address(address.split("!")[-1].strip())
+        if pa is not None and pa[0] == "ram":
+            value = pa[1]                    # an explicit address inside a function stays that address
+    elif isinstance(tr, tg.AddressTarget):
+        bd, value = tr.bound, tr.value
+    else:
+        return f"error bad_target: '{address}' is not an address, function or label."
+    art = ctx.indexer.paths(bd.project).artifacts / bd.binary.sha256
+    img = Image.from_pe(art) if art.is_file() else None
+    if img is None:
+        return f"error bad_args: {bd.binary.name} is not a PE image; address mode reads PE images only."
+    value += max(offset, 0)
+    sec = img.section_at(value)
+    if sec is None:
+        return f"error not_found: {fmt_addr(value, bd.psize)} is outside the sections of {bd.binary.name}."
+    n = max(1, min(length, ff.MAX_DUMP, sec.end - value))
+    chunk = img.read(value, n) or b""
+    raw = len(sec.data)
+    head = (f"{bd.binary.name} {bd.addr(value)}-{bd.addr(value + len(chunk))}, section at {bd.addr(sec.va)} "
+            f"{'code' if sec.executable else 'data'}, {raw} initialised bytes")
+    tail = []
+    if value + len(chunk) < sec.end:
+        tail = [f"… more bytes. address={bd.addr(value + len(chunk))}"
+                + (f" (max {ff.MAX_DUMP} per call)" if length > ff.MAX_DUMP else "")]
+    if value >= sec.va + raw:
+        head += "; this range is the zero-filled tail of the section"
+    note = [tr.binary_note] if tr.binary_note else []
+    return _page(ctx, note + [head] + ff.hexdump_lines(chunk, value, bd.psize * 2) + tail, "hexdump", args, "",
+                 budget, "code")
+
+
+@tool("hexdump", "Hexdump bytes of a file, an OLE stream or a program address, 16 per line with ASCII.")
 def hexdump(ctx: ServerContext, path: str = "", offset: int = 0, length: int = 256, stream: str = "",
-            cursor: str = "", budget: int = 0) -> str:
-    args = {"path": path, "offset": offset, "length": length, "stream": stream}
+            cursor: str = "", budget: int = 0, address: str = "", binary: str = "") -> str:
+    args = {"path": path, "offset": offset, "length": length, "stream": stream, "address": address,
+            "binary": binary}
     if cursor:
         return _page(ctx, [], "hexdump", args, cursor, budget, "code")
+    if address.strip():
+        return _address_dump(ctx, address.strip(), binary, offset, length, args, budget)
     notes: list[str] = []
     p = resolve_path(ctx, path, notes)
     if isinstance(p, str):

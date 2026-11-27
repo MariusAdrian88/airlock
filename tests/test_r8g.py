@@ -127,7 +127,7 @@ def _patch_image(monkeypatch, base, ent, rec, psize, fields):
     else:
         disp = rec - (ent + 1 + 7)
         code = b"\x55\x48\x8d\x0d" + struct.pack("<i", disp) + b"\xc3"
-    text = cpp.Section(base + 0x1000, b"\0" * 0x680 + code + b"\0" * 0x100, True, 0x1000)
+    text = cpp.Section(base + 0x1000, b"\0" * 0x680 + code + b"\x90" * (0x1000 - 0x680 - len(code)), True, 0x1000)
     data = cpp.Section(rec - 0x10, b"\0" * 0x10 + b"".join(struct.pack("<I" if psize == 4 else "<Q", f) for f in fields)
                        + b"\0" * 0x40, False, 0x100)
     img = cpp.Image(psize, base, [text, data])
@@ -190,7 +190,7 @@ class _Worker:
 def test_function_created_on_demand(tmp_path, monkeypatch):
     ctx, st, bid, base, ent, pm = _prog(tmp_path, "qt")
     addr = base + 0x1c00
-    text = cpp.Section(base + 0x1000, b"\0" * 0x2000, True, 0x2000)
+    text = cpp.Section(base + 0x1000, b"\x90" * 0x2000, True, 0x2000)
     img = cpp.Image(4, base, [text])
     monkeypatch.setattr(cpp.Image, "from_pe", classmethod(lambda cls, p: img))
     w = _Worker(st, bid, addr)

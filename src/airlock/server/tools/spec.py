@@ -67,8 +67,8 @@ def spec_write(ctx: ServerContext, topic: str, title: str, body: str, sources: s
     if not body.strip() or len(body) > sp.MAX_BODY:
         return sp.err("bad_body", f"the body must be 1 to {sp.MAX_BODY} characters")
     st = ctx.indexer.store(pp.name)
-    ranges = sp.image_ranges(st)
-    refusal = specfilter.check(title, ranges) or specfilter.check(body, ranges)
+    ranges, image = sp.image_ranges(st), sp.image_bytes(st)
+    refusal = specfilter.check(title, ranges, image) or specfilter.check(body, ranges, image)
     if refusal:
         return refusal
     srcs = sp.parse_sources(st, sources)

@@ -97,7 +97,7 @@ TOOL_SUMMARIES: dict[str, str] = {
     "switch_tables": "Show recovered switch tables of a function.",
     "constants": "Find functions that use a given constant.",
     "ole_streams": "List the streams of an OLE file.",
-    "hexdump": "Show a range of a file as hex and ASCII.",
+    "hexdump": "Show a range of a file or a program address as hex and ASCII.",
     "file_diff": "Show changed byte ranges between two files.",
     "record_guess": "Guess record layouts in a data file.",
     "spec_write": "Write a specification page (code and addresses are rejected).",

@@ -38,11 +38,16 @@ Done 2026-11-27:
   45 min (run 1 about 2 h 10 min). The run-1 flag error is gone.
 
 Next (in this order):
-- Run 2 friction (in progress): `function` on data created a function; `hexdump` by program address;
-  `delphi_forms` cuts long values; spec filter refuses synthetic hex vectors; unbound error after a restart.
-- Decompiler: record base register lost in the tile-set reader (`uRam000000xx`), Delphi exception handler blocks
-  missing from `function`, the parent of a nested procedure ignores writes to its locals, field names for record
-  types (not only form classes), names for Delphi globals (the antialias variable).
+- Run 2 friction: done (section "Run 2 friction fixes (server side)"). The full suite and a Ghidra check of the
+  worker part (`_mem_ref` in `funcs.py`) were not run (session limit on long runs): run both first.
+- Decompiler (needs Ghidra runs; findings in "Run 2 friction fixes (server side)" item F):
+  - record base register lost in the tile-set reader `FUN_0048b764` (`uRam0000..`): type the register `Self` or
+    record parameter from the callers;
+  - Delphi exception handler blocks missing from `function` (Save1Click handler code 0x004ae328..0x004ae3be is
+    reached only through `push offset X; push fs:[0]` landing pads): disassemble X and add it to the owner's body;
+  - the parent of a nested procedure ignores writes to its locals;
+  - field names for record types (not only form classes); names for Delphi globals (the antialias variable);
+  - a flow-based `_stops` rule for on-demand creation (see item A).
 - Wiki: describe the changes of 2026-11-27/28 (elicitation eras, Codex trust, Delphi labels and property values,
   handler names, RTL rules, `record_guess` chunk walker, token estimate).
 Test policy: one regression test per real fix; run the test files of the changed modules; the full suite only for
@@ -1302,3 +1307,34 @@ The two "Open" lines of "Recon fixes (Delphi)" and "Delphi open items": `@LStrCa
 - **Still open.** A Delphi program with fewer than 16 string literals gets no `delphistr` pass at all (no register
   prototypes, no RTL shapes); the parent's stale locals are only commented, not corrected; a function that Ghidra split
   stays split.
+
+## Run 2 friction fixes (server side)
+
+- A (function on data). Slipped through: data in the CODE section that is no string (typed constants, tables, records; e.g.
+  8 bytes at 0x004ae420 before a string header, referenced by `push offset`). `targets._data_evidence` now refuses before
+  the worker is asked: no call/jump edge reaches the address and either code reads/writes it, or the bytes are a table of
+  image addresses or zeros. Answer: `no function at 0x..; it is data (a table of 6 addresses), referenced from F 0x..;
+  bytes: hexdump address=0x..`. Worker `create_functions` also: undefined bytes with read/write refs = `data`.
+  Not taken (main session review): a `_stops` rule that removed a trial routine whose last instruction by address is
+  no return/unconditional jump. It read only the highest-address instruction (wrong for routines with more exits or a
+  closing loop jump) and calls to routines that do not return; never run in Ghidra. Next decompiler round: redo it
+  on the flow (all exits) and check it on Tile Studio.
+  Test fixtures with all-zero code were changed to filler code bytes. Tests: `tests/test_run2_server.py`.
+- B. `hexdump address=<0x.. | function | label> [binary=] [offset] [length]` reads a PE image at a virtual address (address
+  column, section kind, zero-filled virtual tail); file-offset mode unchanged. `xrefs`/`function` data answers carry the
+  `hexdump address=` fact.
+- C. `delphi_forms`: strings cut at 1000 (was 120), `*Filter` properties never, summary cap 6000 (was 600).
+  `DELPHI_VERSION` 10 -> 11 (rows are re-derived on open).
+- D. `specfilter.check(..., image)`: with the stored copies of the binaries known (`specs.image_bytes`), a byte run is
+  refused only if it, or any 16-byte stretch of it, occurs in the image (also dword-swapped), or is over 256 bytes;
+  single-byte padding runs pass. No image known: refused as before. `vector:` lines unchanged.
+- E. Already right: a new process answers `error unbound: no project is open. projects: <names>.` for every project tool
+  (test over the catalog added). The role is not named: the server never guesses it (DESIGN 9).
+- F (investigation only). Reader = FUN_0048b764 (signature `undefined FUN_0048b764(undefined4, int*, undefined4,
+  undefined1*)` __register): the only decompile with `uRam0000..`; the record base register (EAX/ESI-held Self/record) is
+  not a typed parameter, so fields print as absolute RAM. Handler blocks: Save1Click (0x004ada88, size 2208, ends
+  0x004ae328) lacks the code 0x004ae328..0x004ae3be (`push` of landing pads `0x4ae3b9`, finally/except bodies); Delphi
+  places SEH handler code after the epilogue, reached only through `push offset` into the frame, so Ghidra never flows
+  there. Proposed fix (worker, not done): in the Delphi pass, for each `push offset X` followed by `push fs:[0]` in a
+  prologue, disassemble X and add its body to the owning function (CreateFunction with body extension) and type the
+  register-passed record parameter from callers' `mov eax, [..]` / vmt use.

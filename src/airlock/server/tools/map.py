@@ -85,7 +85,7 @@ def project_describe(ctx: ServerContext, purpose: str = "") -> str:
     if len(text) > 1500:
         return f"error too_long: purpose has {len(text)} characters, the limit is 1500."
     from airlock.server import specfilter, specs as sp
-    refusal = specfilter.check_text(text, sp.image_ranges(st))
+    refusal = specfilter.check_text(text, sp.image_ranges(st), sp.image_bytes(st))
     if refusal:
         return refusal
     pm.set_purpose(st, text)

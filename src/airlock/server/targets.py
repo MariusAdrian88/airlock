@@ -494,7 +494,50 @@ def _data_line(bd: Bound, value: int, what: str) -> str:
     refs = list(st.xrefs_to_address(bid, value, None, 3))
     who = ", ".join(f"{x.src_fn.qualified_name if x.src_fn else '-'} {bd.addr(x.src_addr)}" for x in refs)
     return (f"error not_found: no function at {bd.addr(value)}; it is {what}"
-            + (f", referenced from {who}" if who else ", with no references"))
+            + (f", referenced from {who}" if who else ", with no references")
+            + f"; bytes: hexdump address={bd.addr(value)}")
+
+
+def _data_shape(img, value: int) -> str | None:      # noqa: ANN001  cpp.Image
+    """What the bytes at ``value`` are when they cannot be the start of a routine: a table of image addresses
+    (jump table, pointer array, typed constant) or a run of zero bytes. None when they may be code."""
+    ps = img.psize
+    b = img.read(value, 8 * ps)
+    if b is None:
+        return None
+    words = [int.from_bytes(b[i:i + ps], "little") for i in range(0, len(b), ps)]
+    n = 0
+    while n < len(words) and words[n] and img.in_image(words[n]):
+        n += 1
+    if n >= 2:
+        more = 0
+        while True:
+            w = img.read(value + (n + more) * ps, ps)
+            if more >= 56 or w is None or not (v := int.from_bytes(w, "little")) or not img.in_image(v):
+                break
+            more += 1
+        return f"a table of {n + more}{'+' if more >= 56 else ''} addresses"
+    if not any(b[:8]):
+        return "zero-filled bytes"
+    return None
+
+
+def _data_evidence(ctx: ServerContext, bd: Bound, value: int) -> str | None:
+    """Why the address is data and not code, or None: no call or jump reaches it and either code reads or writes
+    it as memory, or its bytes are a table of image addresses or zeros (Delphi keeps typed constants, jump
+    tables and records in the CODE section). The text is the ``what`` of ``_data_line``."""
+    from airlock.server.cpp import Image
+
+    refs = list(bd.store.xrefs_to_address(bd.binary.id, value, None, 200))
+    if any(x.kind in CODE_EDGES for x in refs):
+        return None
+    art = ctx.indexer.paths(bd.project).artifacts / bd.binary.sha256
+    img = Image.from_pe(art) if art.is_file() else None
+    shape = _data_shape(img, value) if img is not None else None
+    modes = sorted({x.kind for x in refs if x.kind in ("read", "write")})
+    if shape is None and not modes:
+        return None
+    return "data (" + ", ".join(([shape] if shape else []) + ([f"accessed by code: {'/'.join(modes)}"] if modes else [])) + ")"
 
 
 def _create_on_demand(ctx: ServerContext, binary: str, target: str) -> FunctionTarget | str | None:
@@ -514,6 +557,9 @@ def _create_on_demand(ctx: ServerContext, binary: str, target: str) -> FunctionT
     if s is not None:      # Delphi keeps string literals in CODE: a string (or the middle of one) is no function
         return _data_line(bd, value, f"the string {preview(s.value, 40)}" if s.address == value
                           else f"inside or just before the string {preview(s.value, 40)} at {bd.addr(s.address)}")
+    why = _data_evidence(ctx, bd, value)
+    if why is not None:    # a table, a record or an initialised global in the code section: a read never makes code of it
+        return _data_line(bd, value, why)
     ix = ctx.indexer
     program = ix.program_of(bd.store, bd.binary)
     entry = value

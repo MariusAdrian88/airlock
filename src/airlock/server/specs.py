@@ -129,6 +129,16 @@ def image_ranges(st: Store) -> list[tuple[int, int]]:
     return specfilter.image_ranges(rows)
 
 
+def image_bytes(st: Store) -> specfilter.ImageBytes | None:
+    """The stored copies of the analysed binaries, or None when the project has none or one is missing (the
+    filter then refuses every byte run)."""
+    arts = st.path.parent / "artifacts"
+    files = [arts / b.sha256 for b in st.list_binaries()]
+    if not files or not all(f.is_file() for f in files):
+        return None
+    return specfilter.ImageBytes(files)
+
+
 # -- dirty side: database ---------------------------------------------------------------------
 
 def audit(st: Store, role: str, tool: str, args: str, kind: str, detail: str) -> None:
@@ -230,14 +240,14 @@ def render_file(s: dict) -> str:
 def approve(st: Store, prefix: str = "", dry_run: bool = False) -> list[dict]:
     """Person's step (CLI only): set the latest 'reviewed' specs under ``prefix`` to 'final'.
     Returns the specs (with body) that were, or with ``dry_run`` would be, approved."""
-    ranges = image_ranges(st)
+    ranges, image = image_ranges(st), image_bytes(st)
     out = []
     for c in latest(st, prefix):
         if c["status"] != "reviewed":
             continue
         full = get_spec(st, c["topic"], version=c["version"])
         assert full is not None
-        if specfilter.check(full["title"], ranges) or specfilter.check(full["body"], ranges):
+        if specfilter.check(full["title"], ranges, image) or specfilter.check(full["body"], ranges, image):
             continue
         out.append(full)
         if not dry_run:
@@ -275,12 +285,12 @@ def publish(st: Store, pp: ProjectPaths, role: str, prefix: str) -> tuple[list[d
     cur = latest(st, prefix)
     final = []
     refused: list[str] = []
-    ranges = image_ranges(st)
+    ranges, image = image_ranges(st), image_bytes(st)
     for c in cur:
         if c["status"] == "final":
             full = get_spec(st, c["topic"], version=c["version"])
             assert full is not None
-            if specfilter.check(full["title"], ranges) or specfilter.check(full["body"], ranges):
+            if specfilter.check(full["title"], ranges, image) or specfilter.check(full["body"], ranges, image):
                 refused.append(c["topic"])
                 continue
             final.append(full)

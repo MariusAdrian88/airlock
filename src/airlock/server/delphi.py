@@ -49,7 +49,7 @@ from airlock.server.cpp import Image
 
 log = logging.getLogger("airlock")
 
-DELPHI_VERSION = 10          # 9: FPC 3.0 interface entries (direct pointers), interface names from the type info; 4: Free Pascal classes; 5: FPC message / interface / init tables, virtual names; 6: FPC interface method names; 7: Delphi dynamic method table (kind 'dynamic'); 8: interface tables (kinds 'interface-tab/-table/-target'), header and empty-stub rows
+DELPHI_VERSION = 11          # 11: DFM string properties kept up to 1000 characters (Filter never cut), summary 6000; 9: FPC 3.0 interface entries (direct pointers), interface names from the type info; 4: Free Pascal classes; 5: FPC message / interface / init tables, virtual names; 6: FPC interface method names; 7: Delphi dynamic method table (kind 'dynamic'); 8: interface tables (kinds 'interface-tab/-table/-target'), header and empty-stub rows
 DELPHI_META = "delphi_version"     # meta key prefix; the full key is ``delphi_version:<binary id>``
 
 MAX_VIRTUAL = 1024                 # virtual method slots read per class
@@ -1485,8 +1485,8 @@ def walk(root: Component):
 _SKIP_PROPS = frozenset({"left", "top", "width", "height", "clientwidth", "clientheight", "taborder", "tabstop",
                          "parentfont", "parentcolor", "parentshowhint", "textheight", "pixelsperinch",
                          "designsize", "explicitleft", "explicittop", "explicitwidth", "explicitheight"})
-PROPS_MAX = 600          # characters of the property summary kept per component
-_STR_MAX = 120
+PROPS_MAX = 6000         # characters of the property summary kept per component (a long line is paged by the tool budget)
+_STR_MAX = 1000          # a string property longer than this is cut; a Filter-like one never is
 
 
 def _prop_text(p: Prop) -> str | None:
@@ -1497,7 +1497,9 @@ def _prop_text(p: Prop) -> str | None:
     k, v = p.kind, p.value
     if k == "str":
         t = str(v).replace(chr(13), "").replace(chr(10), "|")
-        return f"{n}='{t if len(t) <= _STR_MAX else t[:_STR_MAX - 1] + chr(8230)}'"
+        if len(t) > _STR_MAX and not n.lower().endswith("filter"):
+            t = t[:_STR_MAX - 1] + chr(8230)
+        return f"{n}='{t}'"
     if k in ("int", "bool", "ident"):
         return f"{n}={'True' if v is True else 'False' if v is False else v}"
     if k == "float" or k == "currency":

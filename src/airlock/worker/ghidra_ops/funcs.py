@@ -72,6 +72,15 @@ def _call_ref(program: Any, addr: Any) -> bool:
     return any(r.getReferenceType().isCall() for r in program.getReferenceManager().getReferencesTo(addr))
 
 
+def _mem_ref(program: Any, addr: Any) -> bool:
+    """True when an instruction reads or writes memory at ``addr`` (a data table, not a routine)."""
+    for r in program.getReferenceManager().getReferencesTo(addr):
+        t = r.getReferenceType()
+        if t.isRead() or t.isWrite():
+            return True
+    return False
+
+
 def _undo(program: Any, aset: Any) -> None:
     """Remove what a trial disassembly added: its instructions and the references from them."""
     if aset is None:
@@ -166,6 +175,9 @@ def _one(program: Any, addr: Any, monitor: Any, known_code: bool = False, extra:
                     f"{data.getDataType().getName()} {data.getDefaultValueRepresentation()}")
                 return "data"
             listing.clearCodeUnits(data.getMinAddress(), data.getMaxAddress(), False)
+    if not known_code and not _flow_ref(program, addr) and _mem_ref(program, addr):
+        extra.setdefault("data", {})[int(addr.getOffset())] = "undefined bytes that code reads or writes"
+        return "data"
     if not known_code and not _call_ref(program, addr):
         outer = _outer(program, addr, monitor)
         if outer is not None:

@@ -103,7 +103,7 @@ Raw file inspection without Ghidra.
 | Tool | clean_safe | writes | always_on | What it does |
 |---|---|---|---|---|
 | `ole_streams` | no | no | no | List the streams of an OLE file. |
-| `hexdump` | no | no | no | Show a range of a file as hex and ASCII. |
+| `hexdump` | no | no | no | Show a range of a file or a program address as hex and ASCII. |
 | `file_diff` | no | no | no | Show changed byte ranges between two files. |
 | `record_guess` | no | no | no | Guess record layouts in a data file. |
 

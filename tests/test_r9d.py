@@ -80,7 +80,7 @@ class _W:
 def _setup(tmp_path, monkeypatch, **kw):
     ctx, st, bid, base, ent, pm = _prog(tmp_path, "qt")
     addr = base + 0x1c00
-    img = cpp.Image(4, base, [cpp.Section(base + 0x1000, b"\0" * 0x2000, True, 0x2000)])
+    img = cpp.Image(4, base, [cpp.Section(base + 0x1000, b"\x55\x8b\xec\x90" * 0x800, True, 0x2000)])
     monkeypatch.setattr(cpp.Image, "from_pe", classmethod(lambda cls, p: img))
     ctx.worker = _W(st, bid, addr, **kw)
     ctx.indexer.worker = ctx.worker

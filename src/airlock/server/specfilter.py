@@ -6,11 +6,14 @@ the line so the agent can rewrite it as prose or a data-layout table. Pure; no I
 
 from __future__ import annotations
 
+import mmap
 import re
 from collections.abc import Iterable
+from pathlib import Path
 
 MAX_HEX_BYTES = 16           # N: this many consecutive hex bytes (or more) are rejected; magic values,
 #                              signatures and GUIDs up to N-1 bytes stay allowed (interface facts)
+MAX_SYNTH_BYTES = 256        # with the program image known: longest run of bytes that is not in the image (a test vector)
 MAX_DEC_BYTES = 12           # decimal byte values 0-255 in a row (space or comma separated), no table pipes
 ADDRESS_SLACK = 0x100000     # image range = [image_base, highest known address + slack]
 
@@ -145,6 +148,73 @@ def _strong_forms(s: str) -> list[str]:
     return forms
 
 
+class ImageBytes:
+    """The bytes of the analysed program files (the stored copies). ``contains(run)`` is True when the run occurs
+    in one of them; files are mapped, not read into memory."""
+
+    def __init__(self, files: Iterable[Path | str]) -> None:
+        self.files = [Path(f) for f in files]
+
+    def contains(self, run: bytes) -> bool:
+        for f in self.files:
+            try:
+                with open(f, "rb") as fh:
+                    if f.stat().st_size == 0:
+                        continue
+                    with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                        if mm.find(run) >= 0:
+                            return True
+            except (OSError, ValueError):
+                return True        # a file that cannot be read cannot clear the run
+        return False
+
+
+def _byte_runs(s: str) -> tuple[list[bytes], bool]:
+    """(the byte runs of the line the byte checks object to, a form that is never allowed). Words of 8 hex
+    digits are listed in written order and byte-swapped (memory order of a little-endian dword)."""
+    runs: list[bytes] = []
+    for m in _BYTE_RUN.finditer(s):
+        if not _DECIMAL_LIST.fullmatch(m.group(0).strip()):
+            runs.append(bytes(int(t, 16) for t in re.findall(_BYTE, m.group(0))))
+    for m in _LONG_HEX.finditer(s):
+        runs.append(bytes.fromhex(m.group(0)))
+    for m in _HEX_WORDS.finditer(s):
+        words = [bytes.fromhex(w) for w in re.findall(r"[0-9A-Fa-f]{8}", m.group(0))]
+        runs += [b"".join(words), b"".join(w[::-1] for w in words)]
+    for m in _DEC_RUN.finditer(s):
+        if not _DECIMAL_LIST.fullmatch(m.group(0).strip()):
+            runs.append(bytes(int(t) for t in re.findall(r"\d+", m.group(0))))
+    return runs, _is_base64(s)
+
+
+def _run_in_image(run: bytes, image: ImageBytes) -> bool:
+    """True when the run, or any stretch of MAX_HEX_BYTES of it, occurs in the image. A run of one repeated byte
+    (zeros, 0xff) is padding, not program content."""
+    if len(set(run)) <= 1:
+        return False
+    w = min(len(run), MAX_HEX_BYTES)
+    return any(image.contains(run[i:i + w]) for i in range(len(run) - w + 1))
+
+
+def _byte_offence(s: str, image: ImageBytes | None) -> str | None:
+    """Why the byte-run checks refuse the line, or None. Without ``image`` any run is refused; with it only a run
+    that occurs in the image, or one longer than MAX_SYNTH_BYTES."""
+    old = _is_byte_dump(s) or _LONG_HEX.search(s) or _HEX_WORDS.search(s) or _is_decimal_dump(s) or _is_base64(s)
+    if not old:
+        return None
+    if image is None:
+        return f"carries a run of {MAX_HEX_BYTES} or more hex bytes"
+    runs, never = _byte_runs(s)
+    if never or not runs:
+        return f"carries a run of {MAX_HEX_BYTES} or more hex bytes"
+    for r in runs:
+        if len(r) > MAX_SYNTH_BYTES:
+            return f"carries a run of {len(r)} bytes (the limit is {MAX_SYNTH_BYTES})"
+        if _run_in_image(r, image):
+            return "carries a run of bytes that occurs in the program image"
+    return None
+
+
 def image_ranges(bases: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
     """[(image_base, highest_known_address)] -> half-open ranges widened by ADDRESS_SLACK."""
     return [(b, max(top, b) + ADDRESS_SLACK) for b, top in bases if b]
@@ -154,21 +224,22 @@ def _in_ranges(v: int, ranges: list[tuple[int, int]]) -> bool:
     return any(lo <= v < hi for lo, hi in ranges)
 
 
-def check_text(text: str, ranges: list[tuple[int, int]] | None = None) -> str | None:
+def check_text(text: str, ranges: list[tuple[int, int]] | None = None, image: ImageBytes | None = None) -> str | None:
     """``check`` for a free paragraph on one line (the project purpose): the whole text, then each
     sentence or statement alone, so that code in the middle of a paragraph is seen."""
-    err = check(text, ranges)
+    err = check(text, ranges, image)
     if err:
         return err
     for part in re.split(r"(?<=[.;!?])\s+", text):
-        err = check(part, ranges)
+        err = check(part, ranges, image)
         if err:
             return err
     return None
 
 
-def check(text: str, ranges: list[tuple[int, int]] | None = None) -> str | None:
-    """First offence as ``error code: ...`` or None. ``ranges`` come from ``image_ranges``."""
+def check(text: str, ranges: list[tuple[int, int]] | None = None, image: ImageBytes | None = None) -> str | None:
+    """First offence as ``error code: ...`` or None. ``ranges`` come from ``image_ranges``; ``image`` (the program
+    files) lets byte runs that do not occur in the program through, up to MAX_SYNTH_BYTES: synthetic test vectors."""
     ranges = ranges or []
     in_fence = False
     for n, raw in enumerate(text.splitlines(), 1):
@@ -203,10 +274,11 @@ def check(text: str, ranges: list[tuple[int, int]] | None = None) -> str | None:
                     return _err("spec_has_code", n, line, what,
                                 "allowed: prose and field/offset/size/meaning tables")
         b = _byte_view(s)
-        if _is_byte_dump(b) or _LONG_HEX.search(b) or _HEX_WORDS.search(b) or _is_decimal_dump(b) or _is_base64(b):
-            return _err("spec_has_bytes", n, line,
-                        f"carries a run of {MAX_HEX_BYTES} or more hex bytes",
-                        "allowed: the byte layout as fields, not dumped bytes")
+        why = _byte_offence(b, image)
+        if why:
+            return _err("spec_has_bytes", n, line, why,
+                        "allowed: the byte layout as fields, or test-vector bytes that are not in the program"
+                        if image is not None else "allowed: the byte layout as fields, not dumped bytes")
         if _POINTER_LIT.search(s):
             return _err("spec_has_address", n, line, "carries a pointer-sized hex literal",
                         "allowed: the thing by role, no address")

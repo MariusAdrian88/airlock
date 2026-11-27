@@ -65,12 +65,12 @@ def hx(b: bytes) -> str:
 
 # -- hexdump -----------------------------------------------------------------------------
 
-def hexdump_lines(data: bytes, base: int) -> list[str]:
+def hexdump_lines(data: bytes, base: int, width: int = 8) -> list[str]:
     out = []
     for i in range(0, len(data), 16):
         row = data[i:i + 16]
         asc = "".join(chr(c) if 32 <= c < 127 else "." for c in row)
-        out.append(f"0x{base + i:08x}  {hx(row):<47}  |{asc}|")
+        out.append(f"0x{base + i:0{width}x}  {hx(row):<47}  |{asc}|")
     return out
 
 
