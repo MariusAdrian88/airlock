@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from airlock.server import dotnet as dn
+from airlock.server import dotnet_layout
 
 log = logging.getLogger(__name__)
 
@@ -303,6 +304,18 @@ def parse(md: Any, parsed: Any, pe: Any = None) -> Meta:
             offsets[r.Field.row_index] = int(r.Offset)
     frows = md.Field.rows if md.Field is not None else []
     fowner = field_owners(md, parsed)
+    cl: dict[int, tuple[int | None, int | None]] = {}
+    if md.ClassLayout is not None:
+        for r in md.ClassLayout.rows:
+            cl[r.Parent.row_index] = (int(r.PackingSize) or None, int(r.ClassSize) or None)
+    seq: dict[int, tuple[int, dict[int, int]]] = {}       # sequential types: size and field offsets, computed
+    try:
+        seq = dotnet_layout.compute(md, parsed, dotnet_layout.pointer_size(pe) if pe is not None else None, cl)
+    except Exception as e:  # noqa: BLE001  layouts are an extra
+        log.warning("sequential layouts stopped: %s: %s", type(e).__name__, e)
+    for _size, offs in seq.values():
+        for frow, off in offs.items():
+            offsets.setdefault(frow, off)
     tok_of_name = {parsed.types[j].name: dn.TYPE_TOKEN | (j + 1) for j in range(ty.n)}
     for i, r in enumerate(frows, 1):
         f = r.Flags
@@ -316,17 +329,15 @@ def parse(md: Any, parsed: Any, pe: Any = None) -> Meta:
         owner_name = fowner.get(i)
         out.fields.append((0x04000000 | i, tok_of_name.get(owner_name or "", 0), _s(r.Name),
                            _field_sig(bytes(raw), names), ",".join(fl), offsets.get(i), consts.get(i)))
-    cl = {}
-    if md.ClassLayout is not None:
-        for r in md.ClassLayout.rows:
-            cl[r.Parent.row_index] = (int(r.PackingSize) or None, int(r.ClassSize) or None)
     for i, r in enumerate(tdefs, 1):
         f = r.Flags
         explicit = getattr(f, "tdExplicitLayout", False)
-        seq = getattr(f, "tdSequentialLayout", False)
-        if explicit or i in cl:
+        is_seq = getattr(f, "tdSequentialLayout", False)
+        if explicit or i in cl or i in seq:
             pack, size = cl.get(i, (None, None))
-            out.layouts.append((dn.TYPE_TOKEN | i, "explicit" if explicit else ("sequential" if seq else "auto"),
+            if size is None and i in seq:
+                size = seq[i][0]
+            out.layouts.append((dn.TYPE_TOKEN | i, "explicit" if explicit else ("sequential" if is_seq else "auto"),
                                 pack, size))
 
     # -- properties and events

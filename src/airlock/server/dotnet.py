@@ -28,6 +28,7 @@ import functools
 import logging
 import os
 import re
+import struct
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -38,7 +39,7 @@ from airlock.index.store import DN_METHOD_HI, DN_METHOD_LO, US_BASE, Binary, Fun
 
 log = logging.getLogger(__name__)
 
-DOTNET_VERSION = 7            # meta key ``dotnet_version:<binary id>``; older rows are parsed again
+DOTNET_VERSION = 8            # meta key ``dotnet_version:<binary id>``; older rows are parsed again
 TYPE_TOKEN = 0x02000000
 METHOD_TOKEN = 0x06000000
 REF_LO, REF_HI = 0x0A000000, 0x0B000000      # MemberRef tokens: import slots of external callees
@@ -137,6 +138,9 @@ for _o in OP2:
                 else 1 if _o in (0x12, 0x19) else 0)
 
 
+_U4 = struct.Struct("<I").unpack_from
+
+
 def _scan_calls(code: bytes) -> list[tuple[int, int, int]]:
     """(kind, token, IL offset) of the call-like instructions of an IL body: kind 0 =
     call/callvirt/newobj/jmp, 1 = ldtoken (the caller keeps method tokens only; calli has no
@@ -144,27 +148,28 @@ def _scan_calls(code: bytes) -> list[tuple[int, int, int]]:
     Stops at an undefined opcode (data, damaged body)."""
     out: list[tuple[int, int, int]] = []
     i, n, sz, sz2 = 0, len(code), _SZ, _SZ2
-    frm = int.from_bytes
+    u4 = _U4
+    code = code + b"\x00\x00\x00\x00\x00\x00"      # a cut operand reads as its low bytes, like the slice it replaces
     while i < n:
         op = code[i]
         if op == 0x28 or op == 0x6F or op == 0x73 or op == 0x27:
-            out.append((0, frm(code[i + 1:i + 5], "little"), i))
+            out.append((0, u4(code, i + 1)[0], i))
             i += 5
         elif op == 0xD0:
-            out.append((1, frm(code[i + 1:i + 5], "little"), i))
+            out.append((1, u4(code, i + 1)[0], i))
             i += 5
         elif op == 0x72:
-            out.append((2, frm(code[i + 1:i + 5], "little"), i))
+            out.append((2, u4(code, i + 1)[0], i))
             i += 5
         elif op == 0xFE:
             if i + 1 >= n:
                 break
             o2 = code[i + 1]
             if o2 == 6 or o2 == 7:
-                out.append((3, frm(code[i + 2:i + 6], "little"), i))
+                out.append((3, u4(code, i + 2)[0], i))
                 i += 6
             elif o2 == 0x15:
-                out.append((4, frm(code[i + 2:i + 6], "little"), i))
+                out.append((4, u4(code, i + 2)[0], i))
                 i += 6
             else:
                 s = sz2[o2]
@@ -172,7 +177,7 @@ def _scan_calls(code: bytes) -> list[tuple[int, int, int]]:
                     break
                 i += 2 + s
         elif op == 0x45:
-            i += 5 + 4 * frm(code[i + 1:i + 5], "little")
+            i += 5 + 4 * u4(code, i + 1)[0]
         else:
             s = sz[op]
             if s < 0:
@@ -332,7 +337,12 @@ def normal_module(module: str) -> str:
 def _open(path: Path | None = None, data: bytes | None = None) -> Any:
     import dnfile
 
+    from airlock.server import dotnet_fast
     logging.getLogger("dnfile").setLevel(logging.ERROR)
+    try:                       # the fast table reader; dnfile for a file it cannot follow
+        return dotnet_fast.FastPE(path.read_bytes() if data is None else data)
+    except Exception as e:  # noqa: BLE001
+        log.debug("fast metadata reader gave up (%s: %s), using dnfile", type(e).__name__, e)
     return dnfile.dnPE(str(path)) if data is None else dnfile.dnPE(data=data)
 
 
@@ -1171,6 +1181,9 @@ def il_listing(path: Path, token: int) -> tuple[list[str] | None, str | None]:
     res: _Resolver = parsed.res
     us = getattr(pe.net, "user_strings", None)
     out: list[str] = []
+    ats: list[int] = []                                      # IL offset of each line of ``out``
+    ins: list[tuple[int, int, bool, int | None]] = []        # (offset, opcode, two-byte, constant or token) for the enum notes
+    targets: set[int] = set()
     i, n = 0, len(code)
     frm = int.from_bytes
     while i < n:
@@ -1189,23 +1202,29 @@ def il_listing(path: Path, token: int) -> tuple[list[str] | None, str | None]:
             second = False
         if name is None:
             out.append(f"IL_{at:04x} .byte 0x{code[at]:02x}")
+            ats.append(at)
             continue
         arg = ""
+        val: int | None = None
         if not second and op == 0x45:                       # switch
             cnt = frm(code[i:i + 4], "little")
             base = i + 4 + 4 * cnt
             tg = [frm(code[i + 4 + 4 * k:i + 8 + 4 * k], "little", signed=True) + base for k in range(cnt)]
             arg = "(" + ", ".join(f"IL_{t:04x}" for t in tg) + ")"
+            targets.update(tg)
             i = base
         else:
             raw = code[i:i + size]
             i += size
             if not second and op in _B1 and op >= 0x2B:
+                targets.add(i + frm(raw, "little", signed=True))
                 arg = f"IL_{i + frm(raw, 'little', signed=True):04x}"
             elif not second and op in _B4 and op >= 0x38:
+                targets.add(i + frm(raw, "little", signed=True))
                 arg = f"IL_{i + frm(raw, 'little', signed=True):04x}"
             elif (not second and op in _TOK) or (second and op in (0x06, 0x07, 0x15, 0x16, 0x1C)):
                 tok = frm(raw, "little")
+                val = tok
                 if tok >> 24 == 0x70:
                     arg = _user_string(us, tok & 0xFFFFFF)
                 else:
@@ -1213,8 +1232,39 @@ def il_listing(path: Path, token: int) -> tuple[list[str] | None, str | None]:
             elif size:
                 v = frm(raw, "little", signed=op not in (0x22, 0x23) or second)
                 arg = str(v) if op not in (0x22, 0x23) else raw.hex()
+                val = v if op not in (0x22, 0x23) else None
+                if not second and op in (0x0E, 0x10, 0x11, 0x13):      # ldarg.s starg.s ldloc.s stloc.s: unsigned
+                    val = raw[0]
+                elif second and op in (0x09, 0x0B, 0x0C, 0x0E):        # ldarg starg ldloc stloc
+                    val = frm(raw, "little")
+            elif not second and 0x15 <= op <= 0x1E:
+                val = -1 if op == 0x15 else op - 0x16
         out.append(f"IL_{at:04x} {name}{' ' + arg if arg else ''}")
+        ats.append(at)
+        ins.append((at, op, second, val))
+    for k, note in _enum_notes(res, parsed, token, data, off, ins, targets).items():
+        out[ats.index(k)] += f" // {note}"
     return out, None
+
+
+def _enum_notes(res: _Resolver, parsed: Parsed, token: int, data: bytes, off: int,
+                ins: list[tuple[int, int, bool, int | None]], targets: set[int]) -> dict[int, str]:
+    """Enum member names for the constants of one method body (IL offset -> ``Type.Member``); {} when the
+    assembly has nothing to name or the analysis fails: a listing never breaks on it."""
+    try:
+        from airlock.server import dotnet_enum
+        names = getattr(res, "enum_names", None)
+        if names is None:
+            names = res.enum_names = dotnet_enum.Names(res)
+        locs: list[Any] = []
+        if data[off] & 3 == 3:                               # fat header: LocalVarSigTok at +8
+            sig_tok = int.from_bytes(data[off + 8:off + 12], "little")
+            if sig_tok >> 24 == 0x11:
+                locs = names.local_types(sig_tok)
+        return dotnet_enum.annotate(names, ins, targets, names.call_sig(token), locs)
+    except Exception as e:  # noqa: BLE001
+        log.debug("enum notes of 0x%08x: %s: %s", token, type(e).__name__, e)
+        return {}
 
 
 LISTING_STRING_CUT = 200
