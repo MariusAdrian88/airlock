@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import tomllib
 from types import SimpleNamespace
 
 import anyio
@@ -77,6 +76,7 @@ def test_clean_settings_get_the_hook_and_keep_user_entries(tmp_path):
 
 
 def test_codex_profile_has_the_documented_shape(tmp_path):
+    tomllib = pytest.importorskip("tomllib")        # Python 3.11+; airlock itself does not parse TOML
     pp = P.project_paths(tmp_path / "projects", "demo", create=True)
     P.write_clean_deny_rules(pp, deny_dirs=[tmp_path / "data"], deny_files=[tmp_path / "cfg.jsonc"])
     t = tomllib.loads((pp.clean / ".codex" / "config.toml").read_text("utf-8"))
