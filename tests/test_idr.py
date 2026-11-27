@@ -289,6 +289,42 @@ def test_tiny_rules_name_length_and_the_dynarray_thunk(tmp_path):
     assert at["other"] not in got and at["real"] not in got        # a thunk to something else is no SetLength
     assert at["thunk"] not in idr.tiny_rules(img, funcs, {})       # the target must be named first
 
+def test_tiny_rules_name_lstr_topchar_and_lstr_fromstring(tmp_path):
+    """Open point 1 (Delphi 2006/2007 string helpers under MIN_FIXED): ``@LStrToPChar`` by exact code (the empty
+    string is the zero byte in its own code), ``@LStrFromString`` when its jump target is ``@LStrFromPCharLen``."""
+    base = 0x401000                                                # slots (64 bytes apart): target, topchar, fromstr, other
+    topchar = bytes.fromhex("85c07402 c3 00 b8".replace(" ", "")) + struct.pack("<I", base + 64 + 5) + b"\xc3"
+    wrong_topchar = bytes.fromhex("85c07402 c3 00 b8".replace(" ", "")) + struct.pack("<I", base + 99) + b"\xc3"
+
+    def fromstr(target: int, slot: int) -> bytes:
+        return bytes.fromhex("31c98a0a42e9") + struct.pack("<i", target - (base + 64 * slot + 10)) + b"\xc3"
+
+    path, at = make_image(tmp_path, {"target": body(61), "topchar": topchar, "fromstr": fromstr(base, 2),
+                                     "other": fromstr(base + 64, 3), "bad": wrong_topchar})
+    img = Image.from_pe(path)
+    funcs = [(va, None) for va in at.values()]
+    got = idr.tiny_rules(img, funcs, {at["target"]: ["System.@LStrFromPCharLen"]})
+    assert got[at["topchar"]] == ["System.@LStrToPChar"]
+    assert got[at["fromstr"]] == ["System.@LStrFromString"]
+    assert at["other"] not in got and at["bad"] not in got         # another target, a zero byte that is not the pointer
+    assert at["fromstr"] not in idr.tiny_rules(img, funcs, {})     # the target must be named first
+
+
+def test_long_proc_matches_a_function_that_ghidra_split(tmp_path):
+    """Open point 1: ``@LStrCat3`` (116 bytes) is a Ghidra function of 48 bytes (a jump into its middle made a
+    second function). A long match (``LONG_SHAPE`` compared bytes) is no chance prefix; a short one still needs the size."""
+    long_ = body(70, 100)
+    short = body(71, 40)
+    build_kb(tmp_path / "syskb7.bin", ["system"], [(0, "@LStrCat3", long_, masks(len(long_))),
+                                                  (0, "@Short", short, masks(len(short)))])
+    path, at = make_image(tmp_path, {"short": relocated(short, 3, 4), "long": relocated(long_, 1, 2)})
+    img = Image.from_pe(path)
+    kb = idr.read_kb(tmp_path / "syskb7.bin")
+    assert kb.procs[0].fixed >= idr.LONG_SHAPE > kb.procs[1].fixed
+    got = idr.match_all(kb, img, [(at["long"], 48), (at["short"], 12)])
+    assert got == {at["long"]: ["System.@LStrCat3"]}
+
+
 # ── storage, hints, runtime ────────────────────────────────────────────────
 
 @pytest.fixture

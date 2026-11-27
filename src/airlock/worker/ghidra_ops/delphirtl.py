@@ -36,6 +36,8 @@ PUSH_WINDOW = 14         # instructions before a call searched for ``PUSH EBP``
 LINK_MEM = ("DWORDPTR[EBP+0X8]", "[EBP+0X8]")      # the frame link a nested procedure received
 PUSH_EBP, PUSH_LINK = 1, 2
 FRAME_NAME = "parent_frame"
+PARENT_NOTE = ("has nested procedures: they receive this frame pointer and change its local variables, which "
+               "the decompiler cannot see; a local that a nested procedure writes can show a stale value below")
 NESTED_NOTE = ("nested procedure: parent_frame is the frame pointer (EBP) of the enclosing procedure; "
                "its locals are at negative offsets from it")
 
@@ -432,8 +434,9 @@ def apply_delphi_rtl(program: Any, is_stub: Any, monitor: Any = None) -> dict[st
     """Run the three rules over a 32-bit Delphi program (inside the caller's transaction, after
     ``pascalconv``). ``is_stub(function)`` tells the airlock stubs."""
     import jpype
+    from ghidra.program.model.listing import CodeUnit  # type: ignore
     from ghidra.program.model.symbol import SourceType  # type: ignore
-    out = {"dynarr": 0, "flags": 0, "flags_wide": 0, "nested": 0, "frames": 0}
+    out = {"dynarr": 0, "flags": 0, "flags_wide": 0, "nested": 0, "frames": 0, "parents": 0}
     listing = program.getListing()
     refman = program.getReferenceManager()
     fm = program.getFunctionManager()
@@ -487,6 +490,7 @@ def apply_delphi_rtl(program: Any, is_stub: Any, monitor: Any = None) -> dict[st
         if _mark_nested(program, funcs[key]):
             out["nested"] += 1
     types: dict[int, Any] = {}
+    noted: set[int] = set()
     for key, owners in sorted(frame_parents(frames, nested).items()):
         if len(owners) != 1:
             continue
@@ -501,4 +505,9 @@ def apply_delphi_rtl(program: Any, is_stub: Any, monitor: Any = None) -> dict[st
                 types[owner] = None
         if types[owner] is not None and _link_frame(funcs[key], types[owner]):
             out["frames"] += 1
+        if owner not in noted:
+            noted.add(owner)
+            if listing.getComment(CodeUnit.PLATE_COMMENT, parent.getEntryPoint()) is None:
+                listing.setComment(parent.getEntryPoint(), CodeUnit.PLATE_COMMENT, PARENT_NOTE)
+                out["parents"] += 1
     return out

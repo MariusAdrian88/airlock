@@ -66,6 +66,9 @@ def test_delphi_rtl_helpers_are_named_and_their_calls_show_the_arguments(target_
                        (0x4051e8, "System.@LStrCmp"), (0x406004, "System.@DynArraySetLength")):
         assert names.get(addr) == name, (hex(addr), names.get(addr))
     assert names[0x40509c].startswith("System.@LStrLen")
+    for addr, name in ((0x4050e8, "System.@LStrCat3"),          # 116 bytes that Ghidra split into 48 + 67 (long proc, size check off)
+                       (0x40529c, "System.@LStrToPChar"), (0x405040, "System.@LStrFromString")):   # tiny rules
+        assert names.get(addr) == name, (hex(addr), names.get(addr))
     setlen = core.function(ctx, "0x004093b4")                       # two `SetLength(x, 1)` of a dynamic array
     assert re.search(r"FUN_00406004\(&\w+,&\w+,1,1\)", setlen), setlen
     cmp_ = core.function(ctx, "0x00421d2c")                         # `if S = Name`: LStrCmp, then JZ
@@ -107,6 +110,7 @@ def test_delphi_nested_procedure_reads_parent_locals_by_name(target_world):
     """Open item "parent locals": a nested procedure's `parent_frame` points into a structure of the parent's
     stack frame, so `parent_frame + -0x14c` shows the parent's variable; a rename of that variable follows."""
     from airlock.server import registry
+    registry.load_tool_modules()        # registry.call needs the tool modules; other tests may not have loaded them
     ctx, _, _ = target_world
     nested = core.function(ctx, "0x004ae4e4")                       # tsp_read_i32 inside tsp_load (0x4ae5bc)
     m = re.search(r"ADJ\(parent_frame\)->(\w+)", nested)

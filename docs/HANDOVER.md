@@ -1278,3 +1278,47 @@ Closes the three "Open" points of "Recon fixes (server side)" items 9, 10 and 3.
   (`server/budget.py`): code 2.4, prose 2.8 (the dense end of what the tools print), still `len/c`. Every cut moves
   about 20-25% earlier. Tests: `test_budget.py` (values, C text must not be undercounted); `test_tools.py`
   `test_function_lines_and_cursor` no longer pins the page start. `function_budget` stays 10000 tokens.
+
+## Open points closed (Delphi)
+
+The two "Open" lines of "Recon fixes (Delphi)" and "Delphi open items": `@LStrCat3` of Delphi 2006/2007 unnamed; `SetLength` with 2+ dimensions and ordered compares without a real-binary check.
+
+- **Cause (`@LStrCat3`).** `syskb7` has the routine (116 bytes, 80 compared). In Tile Studio 2.55 `TS.exe` Ghidra made two
+  functions of it: `0x4050e8` (non-contiguous body, 48 addresses) and `0x40510a` (67), because the routine has a `je` into
+  its middle. `idr.match_procs` skipped every proc longer than the function (`size < p.size - PAD_SLACK`), so the 48-byte
+  function never matched the 116-byte proc. Two more routines are below `MIN_FIXED`: `@LStrToPChar` (12 bytes, the
+  empty string is the `00` inside the code) and `@LStrFromString` (10 bytes, a jump to `@LStrFromPCharLen`).
+- **Change.** `idr.match_procs`: the size check is off for a proc with `LONG_SHAPE` (64) or more compared bytes (a long exact
+  match is no chance prefix; a split function is the only way for it to be shorter). `idr.tiny_rules`: `@LStrToPChar` by
+  exact code (the operand must be `entry + 5`), `@LStrFromString` when its target is named `@LStrFromPCharLen`.
+  `IDR_VERSION` 14 -> 15 (stored hits are recomputed on open).
+- **Before / after (offline IDR run over a copy of the recon project, no Ghidra).** Named of 4485 unnamed: 1175 -> 1246.
+  In the System unit (`0x404000..0x406800`) unnamed 41 -> 33: new `0x4050e8 @LStrCat3`, `0x40529c @LStrToPChar`,
+  `0x405040 @LStrFromString` and the split routines `@HandleAnyException`, `System.InitUnits`, `System.FinalizeUnits`,
+  `ToLongPath`, `LoadResourceModule`. All other string routines of the list (`@LStrCat`, `@LStrCatN`, `@LStrAsg`,
+  `@LStrLAsg`, `@LStrClr`, `@LStrArrayClr`, `@LStrAddRef`, `@LStrCopy`, `@LStrDelete`, `@LStrInsert`, `@LStrSetLength`,
+  `@LStrOfChar`, `@LStrCmp`, `@LStrLen`, `@LStrPos`) were already named. The fragment `0x40510a` stays unnamed (the
+  decompile of `0x4050e8` is cut at the split: a Ghidra function-merge is not done).
+- **Test program.** `tests/data/rtltest.dpr` (MIT) and its 32-bit compile `tests/data/rtltest.exe` (30 KB, compiled with a
+  local Delphi compiler from a rebuild kit, `dcc32 -B -$D- -$L- -$Y-`). It has 2-D and 3-D `SetLength`, `S1 < S2`,
+  `S1 >= S2`, `S1 = S2` on AnsiString and a nested procedure with two parent locals. 20 string literals are in it on
+  purpose: `delphistr` ignores a Delphi program with fewer than `MIN_LITERALS` (16) literals (no RTL pass at all).
+- **Findings on that binary.** (1) `SetLength` with 2 and 3 dimensions already works: `FUN_0040459c(&arr,&typeinfo,2,param_1,
+  param_2)` and `...,3,param_1,param_2,param_3)` (the varargs thunk). (2) Ordered compares work: `S1 < S2` is
+  `cVar1 = FUN_00403dac(..); return cVar1.cf;`, `S1 >= S2` is `!cVar1.cf`, `S1 = S2` (`@LStrEqual`, a plain bool) is `bVar1 = ..`.
+  (3) The nested procedure shows `ADJ(parent_frame)->local_8 = ADJ(parent_frame)->local_8 + param_1;` and `local_c`.
+  (4) **Wrong:** the parent's own decompile was `return param_1 * 10;`: the decompiler's alias analysis treats stack
+  locals below the lowest passed stack pointer (`&stack0xfffffffc`, EBP) as untouched by calls, so the nested
+  writes are invisible. Not fixable from the type system (tried: parameter type; the alias boundary comes from the pointer
+  value). Change: `delphirtl` gives every parent a plate comment (`has nested procedures: ... a local that a nested
+  procedure writes can show a stale value below`, only when the function has no comment), new counter `parents`;
+  `delphistr.VERSION` 9 -> 10, `COLLECTOR_VERSION` 15 -> 16 (15 added to `STRINGS_ONLY_FROM`: opening an older project
+  reruns the string pass only).
+- Tests: `tests/test_idr.py::test_tiny_rules_name_lstr_topchar_and_lstr_fromstring`,
+  `::test_long_proc_matches_a_function_that_ghidra_split`; `tests/test_delphirtl_ghidra.py` (3 tests, `-m ghidra
+  --binary=<any file>`, the file analysed is `tests/data/rtltest.exe`, 68 s); `tests/realdata/test_rd_tilestudio.py`
+  (the three new names; the file ran 6 passed, 1 failed: `test_delphi_nested_procedure_reads_parent_locals_by_name` gets `rename ... not_implemented` because the test never loads the annotate tool modules, not from these changes). Test hint: the worker uses the installed `airlock`, not the worktree; a run that tests worktree
+  code starts it with `-c "import sys; sys.path.insert(0, '<worktree>\\src'); ..."` (see ".NET" above), e.g. through a pytest plugin that wraps `subprocess.Popen`.
+- **Still open.** A Delphi program with fewer than 16 string literals gets no `delphistr` pass at all (no register
+  prototypes, no RTL shapes); the parent's stale locals are only commented, not corrected; a function that Ghidra split
+  stays split.

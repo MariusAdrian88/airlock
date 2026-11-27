@@ -55,7 +55,7 @@ MAX_SLOTS = 8192          # stubs per program, all kinds
 MAX_STUB_PIECES = 255     # the count of a concatenation call is a byte
 MAX_VCALL_STUBS = 4096    # stubs for indirect calls of x86 Pascal code (virtual and interface methods)
 VCALL_WINDOW = 12         # instructions searched backwards for the register arguments of such a call
-VERSION = 9              # of the pass (9: ordering compares return CF/ZF/SF/OF, nested procedures get a typed parent frame; 8: delphirtl rules for Delphi x86); stored in the program (options "airlock", delphi_strings)
+VERSION = 10             # of the pass (10: parents of nested procedures get a plate comment; 9: ordering compares return CF/ZF/SF/OF, nested procedures get a typed parent frame; 8: delphirtl rules for Delphi x86); stored in the program (options "airlock", delphi_strings)
 
 # codePage(2) elemSize(2)=1|2 refCnt(4)=-1: the 8 bytes that end 4 bytes before the characters
 _STRREC = re.compile(rb"(?s)..[\x01\x02]\x00\xff\xff\xff\xff")

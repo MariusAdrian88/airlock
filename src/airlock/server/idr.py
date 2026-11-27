@@ -40,7 +40,7 @@ from airlock.server.cpp import Image
 
 log = logging.getLogger("airlock")
 
-IDR_VERSION = 14              # 14: a system-unit knowledge base of another year names what the best full one misses (D2006/2007 code against kb2009), tiny RTL routines by byte rule (LStrLen, @DynArraySetLength); 13: Free Pascal look-alike names are chosen by class table and evidence; 12: Free Pascal databases keep every LCL / RTL routine (ShowMessage); 11: short Delphi sigdb matches need a long match of their unit; 10: Free Pascal databases; bump when matching or storage changes: projects recompute on open
+IDR_VERSION = 15              # 15: a long proc may match a function split by Ghidra (LStrCat3 of Delphi 2006/2007), tiny rules for @LStrToPChar and @LStrFromString; 14: a system-unit knowledge base of another year names what the best full one misses (D2006/2007 code against kb2009), tiny RTL routines by byte rule (LStrLen, @DynArraySetLength); 13: Free Pascal look-alike names are chosen by class table and evidence; 12: Free Pascal databases keep every LCL / RTL routine (ShowMessage); 11: short Delphi sigdb matches need a long match of their unit; 10: Free Pascal databases; bump when matching or storage changes: projects recompute on open
 VERSION_META = "idr_version"         # ``idr_version:<binary id>`` = ``IDR_VERSION:kb signature:candidates``
 HITS_META = "idr_hits"               # ``idr_hits:<binary id>`` = lines ``<hex address>\t<names>``
 INFO_META = "idr_info"               # ``idr_info:<binary id>`` = one line for humans
@@ -75,13 +75,18 @@ TINY_RULES = (
     (bytes.fromhex("85c07403 8b40fc c3".replace(" ", "")), ("System.@LStrLen", "System.@DynArrayLength")),
 )
 DYNARR_THUNK = bytes.fromhex("54830424 04 e8".replace(" ", ""))     # push esp; add dword [esp], 4; call rel32; ret
+# ``test eax, eax; je +2; ret; db 0; mov eax, <address of that 0>; ret`` (``@LStrToPChar``: the empty string)
+LSTR_TOPCHAR_HEAD = bytes.fromhex("85c0 7402 c3 00 b8".replace(" ", ""))
+LSTR_FROMSTRING_HEAD = bytes.fromhex("31c9 8a0a 42".replace(" ", ""))   # xor ecx,ecx; mov cl,[edx]; inc edx; jmp rel32
 
 
 def tiny_rules(img: Image, funcs: list[tuple[int, int | None]], hits: dict[int, list[str]]
                ) -> dict[int, list[str]]:
-    """Names for unnamed functions by exact code: the length helper (``TINY_RULES``) and the ``@DynArraySetLength``
-    thunk of Delphi 2007 and older, whose call target is a function already named ``DynArraySetLength``. The
-    thunk is 11 bytes with a masked call operand, so it is under MIN_FIXED as well. 32-bit code only."""
+    """Names for unnamed functions by exact code: the length helper (``TINY_RULES``), the ``@DynArraySetLength``
+    thunk of Delphi 2007 and older, whose call target is a function already named ``DynArraySetLength`` (11 bytes
+    with a masked call operand), ``@LStrToPChar`` (the empty string is the zero byte inside its code) and
+    ``@LStrFromString`` (a jump to ``@LStrFromPCharLen``). All are under MIN_FIXED, so no knowledge base can
+    match them. 32-bit code only."""
     out: dict[int, list[str]] = {}
     if img.psize != 4:
         return out
@@ -94,10 +99,19 @@ def tiny_rules(img: Image, funcs: list[tuple[int, int | None]], hits: dict[int, 
         for pat, names in TINY_RULES:
             if code[:len(pat)] == pat and (size is None or size <= len(pat) + 1):
                 out[entry] = list(names)
-        if entry not in out and len(code) == 11 and code[:6] == DYNARR_THUNK and code[10] == 0xC3:
+        if entry in out:
+            continue
+        if len(code) == 11 and code[:6] == DYNARR_THUNK and code[10] == 0xC3:
             tgt = (entry + 10 + int.from_bytes(code[6:10], "little", signed=True)) & 0xFFFFFFFF
             if any(n.rsplit(".", 1)[-1] == "DynArraySetLength" for n in hits.get(tgt, ())):
                 out[entry] = ["System.@DynArraySetLength"]
+        elif (len(code) == 11 and code[:7] == LSTR_TOPCHAR_HEAD and code[7:11] == (entry + 5).to_bytes(4, "little")
+              and img.read(entry + 11, 1) == b"\xc3"):
+            out[entry] = ["System.@LStrToPChar"]
+        elif len(code) >= 10 and code[:5] == LSTR_FROMSTRING_HEAD and code[5] == 0xE9:
+            tgt = (entry + 10 + int.from_bytes(code[6:10], "little", signed=True)) & 0xFFFFFFFF
+            if any(n.rsplit(".", 1)[-1] == "@LStrFromPCharLen" for n in hits.get(tgt, ())):
+                out[entry] = ["System.@LStrFromString"]
     return out
 
 
@@ -416,8 +430,8 @@ def match_procs(kb: Kb, img: Image, entry: int, size: int | None) -> list[int]:
                 continue
             seen.add(idx)
             p = kb.procs[idx]
-            if size is not None and size < p.size - PAD_SLACK:
-                continue
+            if size is not None and size < p.size - PAD_SLACK and p.fixed < LONG_SHAPE:
+                continue                # a long match is no chance prefix: Ghidra splits routines with a jump into the middle
             code = head[:p.size] if p.size <= len(head) else img.read(entry, p.size)
             if code is not None and len(code) == p.size and (int.from_bytes(code, "little") ^ p.dump) & p.keep == 0:
                 out.append(idx)
