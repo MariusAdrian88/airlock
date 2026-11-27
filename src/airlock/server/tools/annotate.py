@@ -48,7 +48,7 @@ _HINTS = {
     "uninitialized": "uninitialised memory has no file bytes",
     "boundary": "force=true cuts or re-decodes them",
     "changed": "the bytes changed since the patch; force=true restores anyway",
-    "decompile_failed": "the limit is defaults.decompile_timeout_s in config.jsonc",
+    "decompile_failed": "the limit is decompile_timeout_s in config.jsonc",
 }
 
 

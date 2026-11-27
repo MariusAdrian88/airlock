@@ -140,7 +140,7 @@ def test_write_retries_a_failed_decompile_once():
     ctx.worker.request = always
     _r, err = an._worker(ctx, bd, "retype_variable", {})
     assert len(tries) == 2 and err == ("error decompile_failed: took too long. "
-                                       "the limit is defaults.decompile_timeout_s in config.jsonc.")
+                                       "the limit is decompile_timeout_s in config.jsonc.")
     ctx.worker.request = lambda op, args, timeout=0: (_ for _ in ()).throw(WorkerError("exists", "name taken"))
     assert an._worker(ctx, bd, "rename_function", {})[1] == "error exists: name taken."
 

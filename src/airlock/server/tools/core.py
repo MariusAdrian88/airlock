@@ -470,7 +470,7 @@ def _now() -> str:
 
 def _timeout_error(fn: Function, what: Any, top: int) -> str:
     return (f"error decompile_timeout: {fn.qualified_name}: {what}. "
-            f"The limit is defaults.decompile_timeout_max_s={top} in config.jsonc.")
+            f"The limit is decompile_timeout_max_s={top} in config.jsonc.")
 
 
 SECONDS_PER_KB = 6          # extra decompile time per KB of code beyond ADAPT_FROM (measured, DESIGN 5)

@@ -103,7 +103,7 @@ def run(config_path: Path | None, profile: str | None, fix: bool, start: bool) -
     lo, hi = RECOMMENDED_PY
     add(Check("OK" if lo <= (v.major, v.minor) <= hi else "WARN", "python",
               py if lo <= (v.major, v.minor) <= hi else
-              f"{py}; Ghidra bundles JPype wheels for 3.9–3.13 only, use 3.13"))
+              f"{py}; airlock supports Python {lo[0]}.{lo[1]}–{hi[0]}.{hi[1]} only, use {hi[0]}.{hi[1]}"))
 
     # Config
     try:
