@@ -1066,6 +1066,13 @@ def record_guess(src: Src, offset: int = 0) -> list[str]:
     big = [g.span for g in guesses if g.kind == "stride" and g.recs >= 20]
     extra = [g for g in extra if not (g.kind == "table" and any(
         min(g.span[1], b) - max(g.span[0], a) >= 0.9 * (g.span[1] - g.span[0]) for a, b in big))]
+    if not extra and not stream:
+        ck = recdetect.tagged_chunks(d, offset, full)
+        # a clean walk that an exact length chain already explains adds nothing; a lying size or a nesting does
+        if ck and (len(ck.lines) > 3 or any("nested" in ln for ln in ck.lines[:1]) or not any(
+                g.kind == "chain" and g.exact and min(g.span[1], ck.span[1]) - max(g.span[0], ck.span[0])
+                >= 0.8 * (ck.span[1] - ck.span[0]) for g in guesses)):
+            extra = [Guess(ck.score, ck.lines, ck.kind, ck.span, True, ck.recs)]
     guesses = guesses + extra
     guesses.sort(key=lambda g: -g.score)
     out = [head]

@@ -846,3 +846,173 @@ def sample_stream(d: bytes) -> str | None:
     sel = blocks[::step]
     # clean waveforms before noisy ones
     return (_stream8(d, sel, False) or _stream16(d, n, False) or _stream8(d, sel, True) or _stream16(d, n, True))
+
+
+# -- generic tagged chunks -----------------------------------------------------------------
+
+CHUNK_WINDOW = 256 * 1024       # bytes scanned; the rest of a larger file is not looked at
+CHUNK_STEPS = 300_000           # record reads per call (all parameter sets, resyncs, nesting)
+CHUNK_LIE_SCAN = 4096           # how far past a record a "lying" size field is searched for the next tag
+CHUNK_STARTS = (0, 2, 4, 6, 8, 12, 16)
+_TAG_OK = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 _-.")
+
+
+def _chunk_params():
+    for size_first in (False, True):
+        for tw in (4, 2, 1, 3):
+            for sw in (4, 2):
+                for big in (False, True):
+                    for whole in (False, True):
+                        for trailer in (0, 4):
+                            for pad in (0, 1):
+                                yield (size_first, tw, sw, big, whole, trailer, pad)
+
+
+class _Walker:
+    def __init__(self, d: bytes, P: tuple):
+        self.d, self.P = d, P
+        self.steps = 0
+        self.hdr = P[1] + P[2]
+
+    def tag_ok(self, pos: int, hi: int) -> bool:
+        size_first, tw, sw = self.P[:3]
+        p = pos + (sw if size_first else 0)
+        if p + tw > hi:
+            return False
+        t = self.d[p:p + tw]
+        if all(c in _TAG_OK for c in t):
+            return tw >= 2 or not t.isdigit()
+        return tw == 1 and not size_first and t[0] <= 0x3f
+
+    def read(self, pos: int, hi: int):
+        """(tag bytes, size field offset, payload start, payload end, record end) or None."""
+        size_first, tw, sw, big, whole, trailer, pad = self.P
+        self.steps += 1
+        if pos + self.hdr > hi or not self.tag_ok(pos, hi):
+            return None
+        tp = pos + (sw if size_first else 0)
+        sp = pos if size_first else pos + tw
+        size = int.from_bytes(self.d[sp:sp + sw], "big" if big else "little")
+        ln = size - self.hdr if whole else size
+        if ln < 0:
+            return None
+        ps = pos + self.hdr
+        end = ps + ln
+        rend = end + trailer + ((ln & 1) if pad else 0)
+        return self.d[tp:tp + tw], sp, ps, end, rend
+
+    def chain_ok(self, pos: int, hi: int, need: int) -> bool:
+        """`need` more records from pos with no gap, or the end of the data reached exactly."""
+        for _ in range(need):
+            if pos == hi:
+                return True
+            r = self.read(pos, hi)
+            if r is None or r[4] > hi:
+                return False
+            pos = r[4]
+        return pos == hi or self.tag_ok(pos, hi)
+
+    def walk(self, lo: int, hi: int, depth: int, lies: list | None):
+        """Walk records in d[lo:hi]. Returns (recs, end, nested, tags, exact)."""
+        pos, recs, nested = lo, 0, 0
+        tags: Counter = Counter()
+        while pos < hi and recs < 20000 and self.steps < CHUNK_STEPS:
+            r = self.read(pos, hi)
+            if r is None:
+                break
+            tag, sp, ps, end, rend = r
+            if rend > hi or (rend < hi and not self.tag_ok(rend, hi) and self.d[rend:hi].strip(b"\0")):
+                nxt = self._resync(ps, hi, rend, tags) if lies is not None and self.P[1] >= 2 and all(c in _TAG_OK for c in tag) else None
+                if nxt is None:
+                    break
+                lies.append((tag, sp, nxt - pos, rend - pos))
+                tags[tag] += 1
+                recs += 1
+                pos = nxt
+                continue
+            tags[tag] += 1
+            recs += 1
+            if depth < 3 and end - ps >= self.hdr * 2:
+                for sub in (0, self.P[1], 4):
+                    if ps + sub + self.hdr > end:
+                        continue
+                    sr, _se, _sn, st, ex = self.walk(ps + sub, end, depth + 1, None)
+                    if ex and sr >= (1 if self.P[1] >= 3 else 2):
+                        recs += sr
+                        nested += sr
+                        tags.update(st)
+                        break
+            pos = rend
+        exact = pos == hi or (pos < hi and not self.d[pos:hi].strip(b"\0") and recs > 0)
+        return recs, pos, nested, tags, exact
+
+    def _resync(self, ps: int, hi: int, rend: int, tags: Counter):
+        for q in range(ps, min(hi - self.hdr, ps + CHUNK_LIE_SCAN)):
+            if q == rend:
+                continue
+            self.steps += 1
+            if self.steps >= CHUNK_STEPS:
+                return None
+            if self.tag_ok(q, hi) and self.chain_ok(q, hi, 3):
+                r = self.read(q, hi)
+                if r is not None and r[4] <= hi:
+                    return q
+        return None
+
+
+def _tag_name(t: bytes) -> str:
+    return "'" + t.decode("ascii") + "'" if all(c in _TAG_OK for c in t) else "0x" + t.hex()
+
+
+def tagged_chunks(d: bytes, org: int, full: bool) -> Found | None:
+    """Records `tag + size + payload` (any tag width 1-4, size u16/u32 LE/BE, size of payload or of the whole
+    record, optional trailer / even padding), after a header, nested allowed. Answers when the walk covers
+    the data; sizes that do not match but whose next tag is found elsewhere are reported per tag."""
+    full = full and len(d) <= CHUNK_WINDOW
+    d = d[:CHUNK_WINDOW]
+    n = len(d)
+    if n < 24:
+        return None
+    best = None
+    steps = 0
+    for P in _chunk_params():
+        w = _Walker(d, P)
+        w.steps = steps
+        for start in CHUNK_STARTS:
+            if start + w.hdr > n or w.read(start, n) is None:
+                continue
+            lies: list = []
+            recs, pos, nested, tags, exact = w.walk(start, n, 0, lies)
+            ok = (exact and full) or (not full and recs >= (24 if P[1] >= 2 else 96))
+            if (P[1] == 1 and len(tags) < 3) or (len(tags) < 2 and recs > 3)                     or (pos - start) < recs * (w.hdr + P[5] + 2):    # empty records chain by accident
+                continue
+            need = (3 if P[1] >= 2 else 6) + (1 if start else 0)
+            if not ok or recs < need or len(tags) > 32 or recs - len(lies) < need - 1 or len(lies) * 4 > recs:
+                continue
+            key = (pos - start, -len(lies), -start, recs)
+            if best is None or key > best[0]:
+                best = (key, P, start, pos, recs, nested, tags, lies, exact)
+        steps = w.steps
+        if steps >= CHUNK_STEPS * 4:
+            break
+    if best is None:
+        return None
+    _k, P, start, pos, recs, nested, tags, lies, exact = best
+    size_first, tw, sw, big, whole, trailer, pad = P
+    tail = f"chain ends exactly at 0x{org + n:x}" if exact else "chain runs through the window"
+    nest = f" ({nested} nested)" if nested else ""
+    endian = "be" if big else "le"
+    order = f"size u{sw * 8}{endian} then tag {tw}B" if size_first else f"tag {tw}B then size u{sw * 8}{endian}"
+    lay = (f"  layout: {order}, size is that of the {'whole record' if whole else 'payload'}"
+           + (", padded to 2" if pad else "") + (f", {trailer}-byte trailer" if trailer else "")
+           + (f", records start after a {start}-byte header" if start else ""))
+    tg = ", ".join(f"{_tag_name(t)}x{c}" if c > 1 else _tag_name(t) for t, c in tags.most_common(8))
+    out = [f"tagged chunks: {recs} records{nest} from 0x{org + start:x}, {tail}", lay, f"  tags: {tg}"]
+    seen: dict[bytes, list] = {}
+    for tag, sp, got, said in lies:
+        seen.setdefault(tag, []).append((sp, got, said))
+    for tag, items in seen.items():
+        sp, got, said = items[0]
+        more = f" ({len(items)} records)" if len(items) > 1 else ""
+        out.append(f"  chunk {_tag_name(tag)} size field 0x{org + sp:x}: next tag found at +{got}, size says +{said}{more}")
+    return Found(1.2 + min(recs, 40) / 100 + (0.1 if exact else 0.0), out, "chunks", (start, pos), recs)

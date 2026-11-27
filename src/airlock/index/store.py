@@ -7,6 +7,8 @@ import contextlib
 import json
 import re
 import sqlite3
+import threading
+import time
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from importlib import resources
@@ -195,6 +197,15 @@ def is_transient_decomp_error(text: str | None) -> bool:
     return any(x in (text or "") for x in TRANSIENT_DECOMP_ERRORS)
 
 
+# Interactive writers (spec_write) waiting for the write lock, per index file. SQLite's busy handler only
+# polls (up to every 100 ms) and has no queue, so a background writer that commits again at once starves
+# them; the background writers call ``Store.yield_to_priority`` between their short transactions.
+_PRIORITY: dict[str, int] = {}
+_PRIORITY_LOCK = threading.Lock()
+WRITE_CHUNK = 5000          # rows per transaction in the bulk writers (rebuild_fts, link_edges)
+DECOMP_CHUNK = 50           # decompile results per transaction
+
+
 class Store:
     """One index.sqlite. Not thread-safe; use one Store per thread."""
 
@@ -214,6 +225,26 @@ class Store:
 
     def close(self) -> None:
         self.db.close()
+
+    @contextlib.contextmanager
+    def priority(self) -> Iterator[None]:
+        """Mark this thread as an interactive writer: background writers pause between transactions."""
+        key = str(self.path)
+        with _PRIORITY_LOCK:
+            _PRIORITY[key] = _PRIORITY.get(key, 0) + 1
+        try:
+            yield
+        finally:
+            with _PRIORITY_LOCK:
+                _PRIORITY[key] -= 1
+
+    def yield_to_priority(self, max_s: float = 5.0) -> None:
+        """Between two transactions of a background write: let an interactive writer take the lock."""
+        if self.db.in_transaction or not _PRIORITY.get(str(self.path)):
+            return
+        end = time.monotonic() + max_s
+        while _PRIORITY.get(str(self.path)) and time.monotonic() < end:
+            time.sleep(0.002)
 
     def __enter__(self) -> Store:
         return self
@@ -401,11 +432,13 @@ class Store:
         rows = self.db.execute(
             "SELECT rowid, src_addr, dst_addr FROM edge WHERE binary_id=?", (binary_id,)
         ).fetchall()
-        with self.db:
-            self.db.executemany(
-                "UPDATE edge SET src_fn=?, dst_fn=? WHERE rowid=?",
-                [(find(r["src_addr"]), find(r["dst_addr"]), r["rowid"]) for r in rows],
-            )
+        for k in range(0, len(rows), WRITE_CHUNK):   # short transactions: others can write in between
+            with self.tx():
+                self.db.executemany(
+                    "UPDATE edge SET src_fn=?, dst_fn=? WHERE rowid=?",
+                    [(find(r["src_addr"]), find(r["dst_addr"]), r["rowid"]) for r in rows[k:k + WRITE_CHUNK]],
+                )
+            self.yield_to_priority()
         self.normalise_import_edges(binary_id)
         self.link_fnptr(binary_id)
         self.link_string_tables(binary_id)
@@ -742,31 +775,39 @@ class Store:
 
     def rebuild_fts(self, binary_id: int) -> None:
         """Repopulate fts rows (function names, strings, imports) of a binary.
-        ref_id is function.id, string.id or import rowid."""
-        with self.tx():
-            self.db.execute("DELETE FROM fts WHERE binary_id=? AND kind<>'note'", (binary_id,))
-            self.db.execute(
-                "INSERT INTO fts(kind, ref_id, binary_id, text) "
-                "SELECT 'function', id, binary_id, "
-                "CASE WHEN namespace IS NULL OR namespace='' THEN name "
-                "ELSE namespace || '::' || name END || ' ' || "
-                "camel_words(COALESCE(namespace || ' ', '') || name) "
-                "FROM function WHERE binary_id=?",
-                (binary_id,),
-            )
-            self.db.execute(
-                "INSERT INTO fts(kind, ref_id, binary_id, text) "
-                "SELECT 'string', id, binary_id, value FROM string WHERE binary_id=?",
-                (binary_id,),
-            )
-            self.db.execute(
-                "INSERT INTO fts(kind, ref_id, binary_id, text) "
-                "SELECT 'import', rowid, binary_id, "
-                "COALESCE(dll || '!', '') || COALESCE(name, '#' || ordinal) || ' ' || "
-                "camel_words(COALESCE(name, '')) "
-                "FROM import WHERE binary_id=?",
-                (binary_id,),
-            )
+        ref_id is function.id, string.id or import rowid. The new rows go in first, in short transactions
+        (a search never sees the binary missing, and the write lock is free between chunks); the rows that
+        existed before are deleted at the end."""
+        old_max = self.db.execute("SELECT COALESCE(MAX(rowid), 0) FROM fts").fetchone()[0]
+        parts = (
+            ("function", "function", "id",
+             "SELECT 'function', id, binary_id, "
+             "CASE WHEN namespace IS NULL OR namespace='' THEN name "
+             "ELSE namespace || '::' || name END || ' ' || "
+             "camel_words(COALESCE(namespace || ' ', '') || name) FROM function"),
+            ("string", "string", "id", "SELECT 'string', id, binary_id, value FROM string"),
+            ("import", "import", "rowid",
+             "SELECT 'import', rowid, binary_id, "
+             "COALESCE(dll || '!', '') || COALESCE(name, '#' || ordinal) || ' ' || "
+             "camel_words(COALESCE(name, '')) FROM import"),
+        )
+        for _kind, table, key, select in parts:
+            lo, hi = self.db.execute(f"SELECT MIN({key}), MAX({key}) FROM {table} WHERE binary_id=?",
+                                     (binary_id,)).fetchone()
+            while lo is not None and lo <= hi:
+                with self.tx():
+                    self.db.execute(
+                        f"INSERT INTO fts(kind, ref_id, binary_id, text) {select} "
+                        f"WHERE binary_id=? AND {key} >= ? AND {key} < ?", (binary_id, lo, lo + WRITE_CHUNK))
+                lo += WRITE_CHUNK
+                self.yield_to_priority()
+        lo = 0
+        while lo < old_max:
+            with self.tx():
+                self.db.execute("DELETE FROM fts WHERE rowid > ? AND rowid <= ? AND binary_id=? AND kind<>'note'",
+                                (lo, min(lo + 4 * WRITE_CHUNK, old_max), binary_id))
+            lo += 4 * WRITE_CHUNK
+            self.yield_to_priority()
 
     def fts_search(
         self, binary_id: int, query: str, kind: str | None = None, limit: int = 50
@@ -1208,37 +1249,47 @@ class Store:
 
     def save_decomp_batch(self, analysis_profile: str, items: Iterable[dict[str, Any]],
                           produced_at: str | None = None) -> int:
-        """Write many decompile results in one transaction. Items: function_id, fn_version,
-        status, c_text, error, ast (list of dicts as insert_ast_nodes takes). A result whose
-        function version changed meanwhile (a rename) is skipped. Returns rows written."""
+        """Write many decompile results, ``DECOMP_CHUNK`` per transaction (the write lock is free between
+        chunks). Items: function_id, fn_version, status, c_text, error, ast (list of dicts as
+        insert_ast_nodes takes). A result whose function version changed meanwhile (a rename) is skipped.
+        Returns rows written."""
+        todo = list(items)
         n = 0
-        with self.db:
-            for it in items:
-                if it.get("status") != "ok" and is_transient_decomp_error(it.get("error")):
-                    continue   # never cache a worker failure
-                row = self.db.execute("SELECT version FROM function WHERE id=?",
-                                      (it["function_id"],)).fetchone()
-                if row is None or row[0] != it["fn_version"]:
-                    continue
-                fid = it["function_id"]
-                self.db.execute(
-                    "INSERT INTO decomp(function_id, fn_version, analysis_profile, c_text, "
-                    "status, error, produced_at) VALUES (?,?,?,?,?,?,?) "
-                    "ON CONFLICT(function_id) DO UPDATE SET fn_version=excluded.fn_version, "
-                    "analysis_profile=excluded.analysis_profile, c_text=excluded.c_text, "
-                    "status=excluded.status, error=excluded.error, "
-                    "produced_at=excluded.produced_at",
-                    (fid, it["fn_version"], analysis_profile, it.get("c_text"), it["status"],
-                     it.get("error"), produced_at))
-                self.db.execute("DELETE FROM ast_node WHERE function_id=?", (fid,))
-                ast = it.get("ast") or []
-                if ast:
-                    self.db.executemany(
-                        "INSERT INTO ast_node(function_id, kind, start_off, end_off, address, "
-                        "target, text) VALUES (?,?,?,?,?,?,?)",
-                        [(fid, r["kind"], r["start_off"], r["end_off"], r.get("address"),
-                          r.get("target"), r.get("text")) for r in ast])
-                n += 1
+        for k in range(0, len(todo), DECOMP_CHUNK):
+            with self.tx():
+                n += self._save_decomp_chunk(analysis_profile, todo[k:k + DECOMP_CHUNK], produced_at)
+            self.yield_to_priority()
+        return n
+
+    def _save_decomp_chunk(self, analysis_profile: str, items: list[dict[str, Any]],
+                           produced_at: str | None) -> int:
+        n = 0
+        for it in items:
+            if it.get("status") != "ok" and is_transient_decomp_error(it.get("error")):
+                continue   # never cache a worker failure
+            row = self.db.execute("SELECT version FROM function WHERE id=?",
+                                  (it["function_id"],)).fetchone()
+            if row is None or row[0] != it["fn_version"]:
+                continue
+            fid = it["function_id"]
+            self.db.execute(
+                "INSERT INTO decomp(function_id, fn_version, analysis_profile, c_text, "
+                "status, error, produced_at) VALUES (?,?,?,?,?,?,?) "
+                "ON CONFLICT(function_id) DO UPDATE SET fn_version=excluded.fn_version, "
+                "analysis_profile=excluded.analysis_profile, c_text=excluded.c_text, "
+                "status=excluded.status, error=excluded.error, "
+                "produced_at=excluded.produced_at",
+                (fid, it["fn_version"], analysis_profile, it.get("c_text"), it["status"],
+                 it.get("error"), produced_at))
+            self.db.execute("DELETE FROM ast_node WHERE function_id=?", (fid,))
+            ast = it.get("ast") or []
+            if ast:
+                self.db.executemany(
+                    "INSERT INTO ast_node(function_id, kind, start_off, end_off, address, "
+                    "target, text) VALUES (?,?,?,?,?,?,?)",
+                    [(fid, r["kind"], r["start_off"], r["end_off"], r.get("address"),
+                      r.get("target"), r.get("text")) for r in ast])
+            n += 1
         return n
 
     def feature_entry_function_ids(self, binary_id: int) -> set[int]:

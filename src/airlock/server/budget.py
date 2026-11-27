@@ -10,7 +10,10 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
-CHARS_PER_TOKEN = {"code": 3.5, "prose": 4.0}
+# Measured with cl100k_base (tiktoken): decompiled C 2.4 chars/token (DAT_/FUN_ names, hex), disassembly 2.1,
+# address/name listings 2.7, English 5.1. Claude's tokenizer ran about 20% above the old 3.5 estimate on a
+# Delphi C view, so the values sit at the dense end of the measured range.
+CHARS_PER_TOKEN = {"code": 2.4, "prose": 2.8}
 MAX_CURSORS = 256
 # Args that do not change which result set a cursor belongs to.
 _IGNORED_ARGS = frozenset({"cursor", "budget"})
@@ -26,7 +29,7 @@ class CursorError(Exception):
 
 
 def estimate_tokens(text: str, kind: str = "prose") -> int:
-    """Conservative token estimate: chars/3.5 for code, chars/4 for prose."""
+    """Conservative token estimate: chars/2.4 for code (C, asm), chars/2.8 for prose."""
     per = CHARS_PER_TOKEN.get(kind)
     if per is None:
         raise ValueError(f"unknown kind {kind!r} (use 'code' or 'prose')")

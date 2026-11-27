@@ -140,7 +140,7 @@ def audit(st: Store, role: str, tool: str, args: str, kind: str, detail: str) ->
 def write_spec(st: Store, role: str, topic: str, title: str, body: str, status: str,
                sources: list[Source]) -> tuple[int, int, bool]:
     """(id, version, created). An identical rewrite of the latest version creates nothing."""
-    with st.db:
+    with st.priority(), st.db:     # background writers (indexer, decompile pass) pause between transactions
         last = st.db.execute("SELECT id, version, title, body, status FROM spec WHERE topic=? "
                              "ORDER BY version DESC LIMIT 1", (topic,)).fetchone()
         if last and (last["title"], last["body"], last["status"]) == (title, body, status):

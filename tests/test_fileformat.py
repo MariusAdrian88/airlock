@@ -668,3 +668,65 @@ def test_hexdump_analysed_binary_without_root_file(env):
     assert out[0] == "app.exe 32 bytes, showing 0x0-0x10"
     assert out[1].startswith("0x00000000  4d 5a 00 01")
     assert call(c, "hexdump", path="nope.exe").startswith("error not_found:")
+
+
+# -- generic tagged-chunk walker (recdetect.tagged_chunks) ---------------------------------------
+
+def _chunk_file(tags, rnd, tw=4, sw=4, fmt="<", lie=None, header=b""):
+    """tag + size + payload records; lie = {record index: size added to the field}."""
+    out = bytearray(header)
+    for i, (tag, n) in enumerate(tags):
+        pl = bytes(rnd.randrange(1, 256) for _ in range(n))
+        size = n + (lie or {}).get(i, 0)
+        out += tag + struct.pack(fmt + ("I" if sw == 4 else "H"), size) + pl
+    return bytes(out)
+
+
+def test_chunks_png_like_big_endian_tag_first():
+    from airlock.server import recdetect
+    rnd = random.Random(31)
+    data = _chunk_file([(b"IHDR", 13)] + [(b"IDAT", rnd.randrange(50, 300)) for _ in range(5)] + [(b"IEND", 0)],
+                       rnd, fmt=">", header=b"\x89PNG\r\n\x1a\n")
+    f = recdetect.tagged_chunks(data, 0, True)
+    assert f and f.kind == "chunks" and f.recs == 7
+    assert "tag 4B then size u32be" in f.lines[1] and "after a 8-byte header" in f.lines[1]
+    assert "'IDAT'x5" in f.lines[2] and len(f.lines) == 3        # no size mismatch: no fact line
+
+
+def test_chunks_riff_like_nested():
+    from airlock.server import recdetect
+    rnd = random.Random(32)
+    sub = _chunk_file([(b"fmt ", 16), (b"data", 400), (b"cue ", 20)], rnd)
+    data = b"RIFF" + struct.pack("<I", len(sub) + 4) + b"WAVE" + sub
+    f = recdetect.tagged_chunks(data, 0, True)
+    assert f and f.recs == 4 and "3 nested" in f.lines[0] and "tag 4B then size u32le" in f.lines[1]
+    # whole-record sizes and 2-byte tags/sizes
+    d2 = bytearray()
+    for tag, n in [(b"ab", 30), (b"cd", 12), (b"ab", 55), (b"ef", 7)]:
+        d2 += tag + struct.pack(">H", n + 4) + bytes(rnd.randrange(1, 256) for _ in range(n))
+    g = recdetect.tagged_chunks(bytes(d2), 0, True)
+    assert g and g.recs == 4 and "tag 2B then size u16be, size is that of the whole record" in g.lines[1]
+
+
+def test_chunks_lying_size_field_is_reported_per_tag(env):
+    from airlock.server import recdetect
+    rnd = random.Random(33)
+    tags = [(b"HEAD", 20), (b"BODY", 90), (b"LIST", 40), (b"BODY", 60), (b"BODY", 33), (b"TAIL", 8)]
+    data = _chunk_file(tags, rnd, lie={2: 17})              # LIST claims 17 bytes too many
+    f = recdetect.tagged_chunks(data, 0x100, True)
+    assert f and f.recs == 6
+    line = [ln for ln in f.lines if ln.startswith("  chunk ")]
+    off = 8 + 20 + 8 + 90 + 4
+    assert line == [f"  chunk 'LIST' size field 0x{0x100 + off:x}: next tag found at +{8 + 40}, size says +{8 + 40 + 17}"]
+    out = _rg(env, "lie.bin", data)
+    assert "chunk 'LIST' size field 0x" in out and "next tag found at +48, size says +65" in out
+
+
+def test_chunks_random_data_and_scan_cap():
+    import time
+    from airlock.server import recdetect
+    rnd = random.Random(34)
+    junk = bytes(rnd.randrange(256) for _ in range(300_000))
+    t = time.time()
+    assert recdetect.tagged_chunks(junk, 0, True) is None
+    assert time.time() - t < 5

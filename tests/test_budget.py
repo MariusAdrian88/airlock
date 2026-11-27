@@ -6,9 +6,16 @@ from airlock.server.budget import (CursorError, CursorStore, estimate_tokens, fi
 
 def test_estimate():
     assert estimate_tokens("", "code") == 0
-    assert estimate_tokens("a" * 7, "code") == 2
-    assert estimate_tokens("a" * 8, "prose") == 2
-    assert estimate_tokens("a" * 9, "prose") == 3
+    assert estimate_tokens("a" * 5, "code") == 3
+    assert estimate_tokens("a" * 6, "code") == 3
+    assert estimate_tokens("a" * 28, "prose") == 10
+    assert estimate_tokens("a" * 29, "prose") == 11
+
+
+def test_estimate_holds_for_c_text():
+    """Decompiled C measured 2.38 chars/token (cl100k) and Claude ran above that: estimate must not undercount."""
+    c = ("  iVar2 = *(int *)(param_1 + 0x1c);\n  FUN_00406004(&DAT_004ca788,&DAT_00408ad0,1,param_3 & 0xff);\n") * 50
+    assert estimate_tokens(c, "code") >= len(c) / 2.5
     with pytest.raises(ValueError):
         estimate_tokens("x", "bogus")
 

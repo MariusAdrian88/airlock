@@ -613,7 +613,7 @@ def test_function_lines_and_cursor(ctx):
     cid = lines[-1].split("cursor=")[1]
     second = core.function(ctx, "main", cursor=cid, budget=100)
     head = second.splitlines()[0]
-    assert head.startswith("// lines 1") and "More:" not in head
+    assert head.startswith("// lines ") and "More:" not in head
     n = int(head.split()[2].split("-")[0])
     assert second.splitlines()[1].startswith(f"  x{n - 1} =")
     assert core.function(ctx, "main", cursor="c_dead").startswith("error bad_cursor:")

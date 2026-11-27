@@ -1246,3 +1246,35 @@ The two open items of "Recon fixes (Delphi)" (Tile Studio 2.55; before/after on 
   read of `dirty\PROJECT.md` -> `Access is denied`, `Get-ChildItem specs` works; `codex exec` in `clean\` refused to
   read it ("permission profile denies reads from dirty"). Auth copy deleted.
 - **Next.** Existing projects get the entry on the next dirty `project_open` or `airlock doctor --fix`.
+
+## Open points closed (server side)
+
+Closes the three "Open" points of "Recon fixes (server side)" items 9, 10 and 3.
+
+- **Item 9, generic chunk walker.** Cause: `record_guess` had only format-specific detectors and the length chain
+  (`fileformat._chains`), which stops at a wrong size and says nothing. Change: `recdetect.tagged_chunks` walks
+  `tag (1-4 B, printable or small int) + size (u16/u32, LE/BE, payload or whole record, optional 4-byte trailer, even
+  padding)`, after a 0-16 byte header, nested chunks to depth 3 (RIFF form type skipped). It answers when the walk
+  covers the data (or a long run in a cut window: 24 records, 96 for 1-byte tags). A size field whose next tag sits
+  elsewhere (confirmed by 3 more consistent records) gives one fact line per tag: `chunk 'LIST' size field 0x...: next
+  tag found at +48, size says +65`. Lies are looked for only with printable tags of 2+ bytes. `record_guess` adds the
+  result when it has a size mismatch, nesting, or no exact length chain explains the same span, so the existing
+  results are unchanged. Cap: 256 KiB scanned, 300k record reads. Evidence: `tests/test_fileformat.py::test_chunks_*`
+  (PNG-like big-endian, RIFF-like nested, whole-record u16, one lying size, random 300 KB < 5 s; measured 0.08 s on 1 MB
+  random, 0.5 s on 1 MB zeros); all older `record_guess` tests pass.
+- **Item 10, slow `spec_write` batch.** Cause (reproduced, `scratchpad\mineepro_lock.py`: a background thread on
+  the same index file, 40k functions, 80k strings, 250k edges): one write lock, and the background writers held it in
+  long single transactions (`rebuild_fts` 1.4-2 s here, the `link_edges` UPDATE of all edges 3.6-10 s, one decompile
+  batch up to 0.3 s); SQLite's busy handler only polls every up to 100 ms with no queue, so a waiting `spec_write`
+  waits for the whole hold, and on a large Delphi binary the holds are minutes. Change (`index/store.py`):
+  `rebuild_fts` inserts the new rows in chunks of 5000 ids and deletes the old rows by rowid range at the end (a search
+  never sees the binary missing); `link_edges` updates in chunks; `save_decomp_batch` commits every 50 results;
+  `Store.priority()` (used by `specs.write_spec`) makes the background writers call `yield_to_priority()` between
+  chunks. Before/after, 7 `spec_write` calls, total seconds: during `rebuild_fts` 12.4 -> 0.32, during `link_edges`
+  9.5 -> 0.16, during decompile batches 0.77 -> 0.04. Test: `tests/test_store_locks.py`.
+- **Item 3, token estimate.** Cause: `CHARS_PER_TOKEN` {code 3.5, prose 4.0} against cl100k_base (tiktoken, measured
+  here): decompiled C with `DAT_`/`FUN_` names and hex 2.38 chars/token, disassembly 2.05, address/name listings
+  2.7, English 5.1; the Delphi C view that estimated 10000 was about 12k real tokens (2.9). Change
+  (`server/budget.py`): code 2.4, prose 2.8 (the dense end of what the tools print), still `len/c`. Every cut moves
+  about 20-25% earlier. Tests: `test_budget.py` (values, C text must not be undercounted); `test_tools.py`
+  `test_function_lines_and_cursor` no longer pins the page start. `function_budget` stays 10000 tokens.
