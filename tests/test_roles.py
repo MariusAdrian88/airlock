@@ -242,6 +242,7 @@ def test_project_create_table_then_create_then_exists(tmp_path, fake_scan):
     assert out.splitlines()[-2] == (
         f"session dirty for My_Prog: write notes and scratch files only under {root / 'dirty'}")
     assert ctx.session.role == "dirty" and ctx.session.project.name == "My_Prog"
+    assert "session bound dirty by project_create" in out
     assert "Open the MCP client" not in out
     man = P.read_manifest(root / P.MANIFEST_NAME)
     assert man["selected_option"] == "B" and man["source"]["root_exe"] == "app.exe"

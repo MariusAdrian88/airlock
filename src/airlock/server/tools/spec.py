@@ -76,7 +76,7 @@ def spec_write(ctx: ServerContext, topic: str, title: str, body: str, sources: s
         return srcs
     if review and not elicit.ask(elicit.spec_message(
             pp.name, [{"topic": topic, "version": "", "title": title, "body": body}],
-            "approve this specification as final?")):
+            "approve this specification as final?"), [topic, title, body]):
         return _review_error(pp)
     sid, ver, created = sp.write_spec(st, ctx.session.role, topic, title, body, status, srcs)
     if review and created:
@@ -172,7 +172,7 @@ def spec_export(ctx: ServerContext, topic_prefix: str = "", format: str = "md") 
         todo = (sp.approve(st, prefix, dry_run=True) + sp.unpublished_final(st, pp, prefix)
                 if elicit.available() else [])
         if not todo or not elicit.ask(elicit.spec_message(
-                pp.name, todo, f"approve and publish {len(todo)} specs to the clean folder?")):
+                pp.name, todo, f"approve and publish {len(todo)} specs to the clean folder?"), todo):
             return _review_error(pp)
         sp.approve(st, prefix)      # the person's yes: reviewed -> final, audit row 'spec_approve'
     final, skipped, gone, refused = sp.publish(st, pp, ctx.session.role, prefix)

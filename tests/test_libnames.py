@@ -100,3 +100,17 @@ def test_tool_wrapper():
 
 def test_case_variants_are_one_name():
     assert libnames._unique("403910\tFPC_ANSISTR_DECR_REF | fpc_ansistr_decr_ref\n403920\tA | B") == {0x403910: "fpc_ansistr_decr_ref"}
+
+
+def test_search_finds_a_library_name_of_a_fun_function(tmp_path):
+    from test_dotnet import add_native, make_dn_ctx
+
+    from airlock.server.tools import core
+    ctx = make_dn_ctx(tmp_path)
+    bid = add_native(ctx)
+    st = ctx.indexer.store("proj")
+    st.insert_functions(bid, [{"entry": 0x10002000, "name": "FUN_10002000", "name_state": "auto", "size": 8}])
+    st.rebuild_fts(bid)
+    st.set_meta(f"idr_hits:{bid}", "10002000\tSystem.@BlockWrite")
+    out = core.search(ctx, "BlockWrite")
+    assert "System.@BlockWrite" in out and "(library name)" in out

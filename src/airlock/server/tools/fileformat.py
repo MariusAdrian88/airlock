@@ -62,8 +62,7 @@ def resolve_path(ctx: ServerContext, path: str, notes: list[str] | None = None) 
             return art
     if not inside:
         names = ", ".join(str(r) for r in roots)
-        return (f"error outside_project: '{path}' is not inside the program folder or dirty\\work "
-                f"({names}).")
+        return f"error outside_project: '{path}' is outside the allowed folders: {names}."
     near = _same_name(roots, p.name)
     return (f"error not_found: no file '{path}' under the program folder or dirty\\work"
             + (f". Files with that name: {', '.join(near)}." if near else "."))

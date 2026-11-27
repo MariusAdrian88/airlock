@@ -404,7 +404,7 @@ def framework_lines(store: Store, tools: list[str] | None = None, disabled_sets:
                 if tl:
                     rest = [x for x in (disabled_tools or []) if x not in tl]
                     fix.append(f"airlock config --set disabled_tools {','.join(rest) or '[]'}")
-                line += f" | off in this profile: {', '.join(off)}"
+                line += f" | not exposed by this server's config: {', '.join(off)}"
                 if fix:
                     line += f" (user fix: {' and '.join(fix)}, then a server restart)"
         out.append(line)

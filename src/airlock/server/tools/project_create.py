@@ -134,7 +134,8 @@ def project_create(ctx: ServerContext, path: str, name: str = "", option: str = 
         f"option {key}: {len(selected)} files ({len(pes)} executables), {code / _MB:.1f} MB code",
         f"root {root_f.rel_path}: {root_note}; {rest} other executables{_state_counts(pes, root_f, states)}",
         *(deny_failed or [f"deny rules for the clean folder written in {pp.clean}"]),
-        *(dirty_lines(pp) if bound is None else [bound]),
+        *(["session bound dirty by project_create; the role is locked for this session", *dirty_lines(pp)]
+          if bound is None else [bound]),
     ])
 
 

@@ -345,7 +345,7 @@ per framework found in the index: `Delphi (N classes): delphi_classes, delphi_fo
 `Qt (N classes): qt_metaobjects`; `MFC (N message map entries): mfc_message_maps, dialogs, menus`;
 `.NET (N types): dotnet_types, dotnet_decompile`; `C++ RTTI (N classes): rtti_classes, vtable`; `Win32 resources (N dialogs): dialogs, menus, string_tables`
 (rows in `dl_class`, `qt_class`, `msgmap_entry`, `dn_type`, `rtti_class`, `res_dialog`). A tool the active profile hides is
-marked `off in this profile: ...` with the exact `airlock config --set disabled_sets a,b` (or
+marked `not exposed by this server's config: ...` with the exact `airlock config --set disabled_sets a,b` (or
 `disabled_tools`; `[]` for none left) command that enables it, followed by a server restart (`projectmap.framework_lines`).
 
 1. *Purpose*: one paragraph from the user or the dirty agent
@@ -1839,6 +1839,11 @@ prefix that are no longer final are withdrawn (file and entry removed).
   unchecked box, an error or no capability = `error needs_approval`. The answer comes from the client's user;
   no tool parameter can approve. The prompt shows spec text only (no provenance, addresses or notes). Whether a
   given client shows the prompt to the user (and does not auto-answer) is the client's behaviour.
+  Two protocol eras (`server/elicit.py`): up to 2025-11-25 the server sends `elicitation/create` during the call;
+  from 2026-07-28 server-initiated requests are forbidden, so the tool returns an `InputRequiredResult` (one form
+  request keyed `approve-<digest>`, `request_state` = the digest, no spec text) and the client re-calls the tool.
+  The re-run recomputes the question and accepts the answer only under the digest of the exact text and full bodies,
+  so an answer cannot approve anything else; nothing is written before the answer. The question is asked once per call.
 - `spec_read` (clean) refuses a published file with more than one hard link. Topics are lowercase path
   segments (`a-z0-9._-`), which also name the published file.
 - Spec versions are immutable rows (`UNIQUE (topic, version)`); specs, provenance and audit

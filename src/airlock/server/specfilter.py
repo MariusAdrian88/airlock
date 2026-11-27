@@ -64,6 +64,7 @@ _PYTHON = re.compile(r"^(?:def\s+\w+\s*\(.*\)\s*(?:->\s*[\w.\[\], ]+)?:"
                      r"|class\s+\w+\s*(?:\(.*\))?:"
                      r"|import\s+[\w.]+(?:\s+as\s+\w+)?\s*$|from\s+[\w.]+\s+import\s+\S"
                      r"|(?:async\s+)?def\s+\w+\s*\(.*\)\s*:.*)")   # no for/while/if/else lines: prose pseudocode stays allowed
+_PY_BARE_IMPORT = re.compile(r"import\s+[\w.]+(?:\s+as\s+\w+)?\s*$")
 _COMMENT = re.compile(r"(?<=[;{}])\s*(?://|#).*$|\s//.*$")
 _FENCE = re.compile(r"^\s*(?:```|~~~)")
 _HEX_LIT = re.compile(r"(?<![\w$])(?:0[xX]|\$)([0-9A-Fa-f]{1,16})\b|\b([0-9A-Fa-f]{5,16})h\b|"
@@ -196,6 +197,9 @@ def check(text: str, ranges: list[tuple[int, int]] | None = None) -> str | None:
             for pat, what in ((_C_ASSIGN, "is an assignment statement"), (_C_CALL, "is a call or return statement"),
                               (_C_INLINE, "is a one-line code block"), (_PYTHON, "is a Python statement")):
                 if pat.match(form):
+                    if (pat is _PYTHON and form is not s and s.startswith("|") and "`" not in s
+                            and _PY_BARE_IMPORT.match(form)):
+                        continue        # a table cell such as "import description" is prose
                     return _err("spec_has_code", n, line, what,
                                 "allowed: prose and field/offset/size/meaning tables")
         b = _byte_view(s)

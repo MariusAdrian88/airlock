@@ -353,7 +353,7 @@ def test_framework_lines_names_tools_and_enable_hint():
     on = [t for t, i in CATALOG.items() if i.set not in ("delphi", "dotnet")]
     out = pm.framework_lines(st, on, ["delphi", "dotnet"], ["patch_bytes"])
     assert len(out) == 3
-    assert out[0].startswith("Delphi (1 classes): delphi_classes, delphi_forms, delphi_events | off in")
+    assert out[0].startswith("Delphi (1 classes): delphi_classes, delphi_forms, delphi_events | not exposed by this server")
     assert "airlock config --set disabled_sets dotnet" in out[0]
     assert out[1] == "Qt (1 classes): qt_metaobjects"
     assert out[2] == "MFC (1 message map entries): mfc_message_maps, dialogs, menus"
@@ -365,7 +365,7 @@ def test_framework_lines_names_tools_and_enable_hint():
 def test_framework_lines_tool_disabled_individually():
     st = _FakeStore({"rtti_class"})
     out = pm.framework_lines(st, ["rtti_classes"], [], ["vtable"])
-    assert "off in this profile: vtable" in out[0] and "disabled_tools []" in out[0]
+    assert "not exposed by this server's config: vtable" in out[0] and "disabled_tools []" in out[0]
 
 
 def test_overview_has_frameworks_section(proj):

@@ -281,6 +281,35 @@ def _qt_method_hits(bd: Bound, query: str, fetch: int,
     return seq
 
 
+def _library_name_hits(bd: Bound, query: str, fetch: int,
+                       groups: dict[str, list[tuple[tuple[int, ...], str]]], seq: int, pfx: str) -> int:
+    """Library names (IDR / sigdb / WARP, shown in place of ``FUN_``) of functions that are still ``FUN_`` in
+    the index: the name index cannot find them. Adds `function Unit.Name addr (library name)` lines."""
+    from airlock.server import libnames
+    toks = [t.lower() for t in re.findall(r"[^\W_]+", query)]
+    if not toks:
+        return seq
+    try:
+        labs = libnames.labels(bd.store, bd.binary.id)
+    except Exception:       # noqa: BLE001  no IDR hits stored: nothing to add
+        return seq
+    n = 0
+    for addr, name in sorted(labs.items()):
+        low = name.lower()
+        if not all(t in low for t in toks):
+            continue
+        fn = bd.store.function_at(bd.binary.id, addr)
+        if fn is None or fn.is_external or not fn.name.startswith("FUN_"):
+            continue
+        seq += 1
+        n += 1
+        groups.setdefault("function", []).append(
+            ((_match_rank(query, name), 0, seq), f"{pfx}function {name} {bd.addr(addr)} (library name)"))
+        if n >= fetch:
+            break
+    return seq
+
+
 def _mfc_handler_hits(bd: Bound, query: str, fetch: int,
                       groups: dict[str, list[tuple[tuple[int, ...], str]]], seq: int, pfx: str) -> int:
     """Generated MFC handler names (`Class::OnCommand_<id>_<leaf>`, see `uijoin.UiIndex.suggest`) of
@@ -343,6 +372,7 @@ def _search_binary(bd: Bound, query: str, kind: str, fetch: int,
     if kind in ("any", "function"):
         seq = _qt_method_hits(bd, query, fetch, groups, seq, pfx)
         seq = _mfc_handler_hits(bd, query, fetch, groups, seq, pfx)
+        seq = _library_name_hits(bd, query, fetch, groups, seq, pfx)
     for value, (key, s) in strings.items():
         total = st.string_copies(b.id, value)
         enc = "" if s.encoding == "ascii" else f" {s.encoding}"

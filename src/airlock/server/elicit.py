@@ -3,15 +3,28 @@
 The answer comes from the client's user, never from the agent: there is no tool parameter that
 approves. ``registry.bind`` sets ``ELICITOR`` for the duration of one call when the request has an
 MCP context; a client without the elicitation capability gives ``available() == False``.
+
+Two eras. Up to protocol 2025-11-25 the server sends ``elicitation/create`` mid-call (``ctx.elicit``).
+From 2026-07-28 server-initiated requests are forbidden: the tool returns an ``InputRequiredResult``
+(one form request, keyed by a digest of the question) and the client re-calls the tool with
+``input_responses``. The tool runs again from the top, recomputes the same question and accepts the
+answer only under the digest of that exact question (``request_state`` repeats it and carries no
+spec text), so a client cannot approve something other than what was shown. Nothing is written
+before ``ask`` returns, so the re-run is safe.
 """
 
 from __future__ import annotations
 
 import contextvars
+import hashlib
+import json
 import logging
 from typing import Any
 
 import anyio.from_thread
+from mcp.server.elicitation import render_elicitation_schema
+from mcp_types import ElicitRequest, ElicitRequestFormParams, ElicitResult, InputRequiredResult
+from mcp_types.version import is_version_at_least
 from pydantic import BaseModel, Field
 
 log = logging.getLogger("airlock")
@@ -22,6 +35,14 @@ MAX_MESSAGE = 6000
 
 class Approval(BaseModel):
     approve: bool = Field(description="Approve and publish these specs")
+
+
+class InputNeeded(Exception):
+    """Raised by ``ask`` in the 2026-07-28 era; ``registry.bind`` returns ``result`` to the client."""
+
+    def __init__(self, result: InputRequiredResult) -> None:
+        super().__init__("input required")
+        self.result = result
 
 
 class Elicitor:
@@ -37,14 +58,40 @@ class Elicitor:
             return False
         return caps is not None and getattr(caps, "elicitation", None) is not None
 
-    def ask(self, message: str) -> bool:
-        """True only when the user accepted with ``approve`` set. Any failure is a no."""
+    def modern(self) -> bool:
+        v = getattr(self.mcp_ctx, "protocol_version", None)
+        return isinstance(v, str) and is_version_at_least(v, "2026-07-28")
+
+    def ask(self, message: str, bind: Any = None) -> bool:
+        """True only when the user accepted with ``approve`` set. Any failure is a no.
+
+        ``bind`` is everything the answer must cover beyond the shown text (full spec bodies);
+        in the modern era the call ends with ``InputNeeded`` until the client answers it."""
+        if self.modern():
+            return self._ask_modern(message, bind)
         try:
             res = anyio.from_thread.run(self.mcp_ctx.elicit, message, Approval)
         except Exception as e:  # noqa: BLE001  client refused, dropped or does not implement it
             log.warning("elicitation failed: %s", e)
             return False
         return getattr(res, "action", "") == "accept" and bool(getattr(getattr(res, "data", None), "approve", False))
+
+
+    def _ask_modern(self, message: str, bind: Any) -> bool:
+        raw = json.dumps([message, bind], sort_keys=True, default=str, ensure_ascii=False)
+        digest = hashlib.sha256(raw.encode()).hexdigest()[:32]
+        key = f"approve-{digest}"
+        answer = (getattr(self.mcp_ctx, "input_responses", None) or {}).get(key)
+        if answer is None or getattr(self.mcp_ctx, "request_state", None) != digest:
+            schema = render_elicitation_schema(Approval)
+            req = ElicitRequest(params=ElicitRequestFormParams(message=message, requested_schema=schema))
+            raise InputNeeded(InputRequiredResult(input_requests={key: req}, request_state=digest))
+        if not isinstance(answer, ElicitResult) or answer.action != "accept":
+            return False
+        try:
+            return Approval.model_validate(answer.content or {}).approve
+        except Exception:  # noqa: BLE001  bad content is a no
+            return False
 
 
 ELICITOR: contextvars.ContextVar[Elicitor | None] = contextvars.ContextVar("airlock_elicitor", default=None)
@@ -55,9 +102,9 @@ def available() -> bool:
     return e is not None and e.available()
 
 
-def ask(message: str) -> bool:
+def ask(message: str, bind: Any = None) -> bool:
     e = ELICITOR.get()
-    return e is not None and e.available() and e.ask(message)
+    return e is not None and e.available() and e.ask(message, bind)
 
 
 def spec_message(project: str, specs: list[dict], what: str) -> str:

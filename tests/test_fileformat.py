@@ -93,7 +93,8 @@ def test_path_roots(env, tmp_path):
     outside.write_bytes(b"zz")
     assert "w.bin" in call(c, "hexdump", path="w.bin")
     assert "in.bin" in call(c, "hexdump", path=str(src / "in.bin"))
-    assert call(c, "hexdump", path=str(outside)).startswith("error outside_project")
+    out = call(c, "hexdump", path=str(outside))
+    assert out.startswith("error outside_project") and "allowed folders:" in out
     assert call(c, "hexdump", path="..\\secret.bin").startswith("error")
     assert call(c, "hexdump", path="missing.bin").startswith("error not_found")
 

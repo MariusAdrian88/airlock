@@ -317,3 +317,11 @@ def test_filter_accepts_dotnet_prose():
                "See [KeePass docs](https://keepass.info) for the plugin API.",
                "[1] first note about the format"):
         assert specfilter.check(ok) is None, ok
+
+
+def test_table_cell_with_import_prose_passes_but_python_is_refused():
+    row = "| R | see below | import description | where the tiles were imported from |"
+    assert specfilter.check(row) is None
+    assert specfilter.check("import os") is not None
+    assert specfilter.check("| R | `import os` | x |") is not None
+    assert specfilter.check("from os import path") is not None

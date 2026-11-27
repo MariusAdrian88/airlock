@@ -173,7 +173,10 @@ def bind(impl: ToolImpl, ctx: Any) -> Callable[..., Any]:
             return refusal
         if "from" in kwargs:      # `from` is a Python keyword: tools name the parameter `from_`
             kwargs["from_"] = kwargs.pop("from")
-        return await anyio.to_thread.run_sync(functools.partial(impl.fn, ctx, *args, **kwargs))
+        try:
+            return await anyio.to_thread.run_sync(functools.partial(impl.fn, ctx, *args, **kwargs))
+        except elicit.InputNeeded as e:      # 2026-07-28 era: ask the person, the client re-calls
+            return e.result
 
     bound.__name__ = impl.name
     bound.__doc__ = impl.description

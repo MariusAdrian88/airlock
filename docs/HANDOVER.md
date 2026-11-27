@@ -28,7 +28,9 @@ Done 2026-11-27:
   Scores: spec accuracy 8/10, implementation 7/10. Time: dirty side about 2 h, clean side about 6 min.
 
 Next (in this order):
-- Real session check: Claude Code runs the guard hook; a client shows the elicitation prompt to the user.
+- Done: real session check. Headless Claude Code 2.1.332 in a clean folder: the guard hook blocks a Bash read of
+  the dirty folder (exit 2) and lets `ls specs` run. Elicitation: see "Elicitation in the 2026-07-28 protocol"
+  (fixed; accept and decline checked with Claude Code through an `Elicitation` hook and with an SDK stdio client).
 - Fixes from the reconstruction run (friction seen by the dirty agent; the first 3 caused the spec errors):
   1. Delphi `function`: register-passed arguments of RTL calls (`SetLength`, `Copy`, `Delete`, `Pos`, `LStrCmp`,
      `Chr`) are lost; nested procedures show as `FUN_` with a fake frame parameter.
@@ -45,6 +47,24 @@ Next (in this order):
      sign of a chunk size field that does not match the data.
   10. One batch of 7 `spec_write` calls took over 2 min (not reproduced); `project_create` binds the session dirty
       without a fact line.
+Recon fixes (server side), 2026-11-27 (items 3, 6-10):
+- 6 fixed: `search` also matches the library name (IDR/sigdb/WARP display name, `libnames.labels`) of a function
+  that is still `FUN_` in the index; line `function System.@BlockWrite 0x... (library name)`
+  (`core._library_name_hits`; test in `tests/test_libnames.py`). FTS itself tokenises `@` and `.` fine.
+- 7 fixed (text): `overview` says `not exposed by this server's config: ...` instead of `off in this profile`; the
+  list is exactly `config.tools`. The reported "tools work" case was not reproduced (direct `registry.call` does not
+  check `config.tools`; the MCP server only advertises `config.tools`). Open: confirm which config that server had.
+- 8 fixed: a table cell such as `import description` no longer counts as Python (`specfilter`); whole-line
+  `import os`, `from x import y` and backticked cells stay refused (`tests/test_specs.py`).
+- 9: the limit is by design (DESIGN 1258); the error now reads `outside_project: '<path>' is outside the allowed
+  folders: <program folder>, <dirty\work>.`. Open: `record_guess` has only format-specific detectors (PGP, PREG,
+  delimited, offset tables, class files), no generic tagged-chunk walker, so a lying size field has no fact line.
+- 10: `project_create` adds `session bound dirty by project_create; the role is locked for this session`
+  (`tests/test_roles.py`). Slow `spec_write` batch: no cause in the code (queries are indexed, one short transaction);
+  likely a write-lock wait on the index while the background indexer or decompile pass writes. Open, not reproduced.
+- 3 not changed: `function` already cuts at `function_budget` (default 10000 tokens by DESIGN section 6, not the 2000
+  `token_budget`) with `lines N-M of T` header and a cursor, and outlines above it. About 12k real tokens against
+  the 10000 estimate (chars/3.5) is the estimator, not a missing cut. Open: lower `function_budget` default if wanted.
 Test policy: one regression test per real fix; run the test files of the changed modules; the full suite only for
 merges, schema or version-key changes, shared core modules and releases (CI runs it on every push). Real-data checks:
 `pytest -q -m realdata --realdata` (3 open-source targets, about 6 min).
@@ -1067,3 +1087,21 @@ Evidence (copies of the r9dv and r9fpc projects, stored C): vc22 function 0x41e3
   `(lambda b__N)` / `(local function g__Name)` in `xrefs direction=to` and `callgraph direction=callers` (`dotnet.origin_name`).
 - Tests: `tests/test_n3.py`; `test_tools_take_the_selector` in `test_dotnet_names.py` changed (ambiguous overloads are merged now).
 - IDR stamp fix (eval round 11): the stamp no longer holds the unnamed-function count; `idr.extend` names only new functions, `resume_project` runs the fix pass before the IDR step, `Indexer.name_new_functions` follows on-demand creation. Test: `test_functions_added_later_are_named_without_a_full_derive`. Real open timing not measured.
+
+## Elicitation in the 2026-07-28 protocol
+
+- Cause: Claude Code 2.1.332 negotiates protocol >= 2026-07-28, where the server may not send requests
+  (`ctx.elicit` -> "no back-channel for server-initiated requests"). `ask()` failed, so approval always gave
+  `needs_approval` (fail closed, but never usable).
+- Change: `server/elicit.py` `Elicitor.ask(message, bind)`. Older era: unchanged `ctx.elicit`. Modern era: raises
+  `InputNeeded(InputRequiredResult)` with one form request keyed `approve-<sha256(message + bind)>` and
+  `request_state` = that digest (no spec text); `registry.bind` returns it. The client retries with
+  `input_responses`; the tool re-runs from the top (nothing is written before `ask`), recomputes the digest and
+  accepts only an `accept` with `approve: true` under that key and a matching `request_state`. Anything else
+  (decline, cancel, false, bad content, other question, forged state) = `needs_approval` or a new question.
+  `bind` is the full topic/title/body (spec_write) or the todo list (spec_export), since the message is cut at 700
+  characters. The SDK `Resolve`/`Elicit` mechanism was not used: the tools are sync functions in a worker thread
+  registered through `registry.bind`, not SDK resolver parameters.
+- Evidence: `tests/test_guard.py` runs the real SDK in-memory `Client` in `legacy` and `auto` (2026-07-28) mode.
+  Real stdio: SDK client (older era) accept/decline for spec_write and spec_export; Claude Code 2.1.332 headless
+  with an `Elicitation` hook: accept -> `spec N ... final`, decline -> `needs_approval`, hook input logged.
