@@ -177,3 +177,31 @@ def test_shutdown_during_creation_is_not_an_error(tmp_path):
     assert fnfix.stale(st, bid)                               # not recorded: done again at the next open
     log = (ctx.indexer.paths("proj").logs / "project.log").read_text(encoding="utf-8")
     assert "interrupted by the server shutdown" in log
+
+
+CASCADE = 0x401700      # called only by the function that round 1 creates
+
+
+class CascadeWorker(FixWorker):
+    """The function made at NEW_HANDLER calls CASCADE, which has no function until a second round."""
+
+    def request(self, op, args=None, timeout=0):
+        if op == "create_functions" and op != self.fail_op and CASCADE in args["addresses"]:
+            self.calls.append((op, args))
+            self.made.add(CASCADE)
+            return {"requested": 1, "created": 1, "skipped": 0, "failed": 0, "reasons": {"created": 1}}
+        r = super().request(op, args, timeout)
+        if op == "extract" and self.created and args["kind"] == "edges":
+            r["rows"] = r["rows"] + [[0x401410, NEW_HANDLER, "ram", CASCADE, None, "call"]]
+        return r
+
+
+def test_call_targets_of_new_functions_get_a_second_round(tmp_path):
+    ctx, st, bid = _setup(tmp_path)
+    ctx.worker = ctx.indexer.worker = CascadeWorker()
+    ctx.worker.project_path = str(ctx.indexer.paths("proj", create=True).ghidra)
+    assert ctx.indexer.create_missing_functions("proj", st, st.get_binary_by_id(bid)) == 3
+    sent = [a["addresses"] for o, a in ctx.worker.calls if o == "create_functions"]
+    assert sent[-1] == [CASCADE] and len(sent) == 2          # one extra round, only the new target
+    assert st.db.execute("SELECT 1 FROM function WHERE binary_id=? AND entry=?", (bid, CASCADE)).fetchone()
+    assert fnfix._call_targets(st, bid) == []

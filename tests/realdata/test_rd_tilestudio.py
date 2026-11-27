@@ -25,6 +25,17 @@ def _store(ctx):
     return st, st.list_binaries()[0].id
 
 
+def test_first_index_leaves_few_direct_call_targets_without_a_function(target_world):
+    """R4: the fix pass runs more rounds (the calls of the functions it creates); what stays are call
+    targets inside an instruction (6 of 97 on the first measure). First in the file: on-demand creation
+    below only lowers the count."""
+    from airlock.server import fnfix
+    ctx, _, _ = target_world
+    st, bid = _store(ctx)
+    left = fnfix._call_targets(st, bid)
+    assert len(left) <= 10, [hex(a) for a in left]
+
+
 def test_config_file_string_is_read_by_one_function(target_world):
     """Source: CONFIG_FILE = 'ts.tsc', used by ReadConfigFile (round 10 n5)."""
     ctx, _, _ = target_world

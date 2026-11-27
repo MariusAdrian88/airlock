@@ -18,7 +18,8 @@ from typing import Any, Callable
 from airlock.index.store import Store
 from airlock.worker.protocol import WorkerError
 
-FIX_VERSION = 6          # 6: direct call targets in no function; 5: route table handlers; 4: MFC dispatch map handlers; 3: Delphi property accessors; 2: Delphi method and event addresses
+FIX_VERSION = 7          # 7: rounds for the call targets of new functions; 6: direct call targets in no function; 5: route table handlers; 4: MFC dispatch map handlers; 3: Delphi property accessors; 2: Delphi method and event addresses
+MAX_ROUNDS = 4          # extra passes over the direct call targets that the new functions bring
 BATCH = 500           # addresses per worker call: one transaction and one save each (the op accepts 20000)
 RESTARTED = ("worker_exited", "timeout")     # errors after which the worker process is gone
 
@@ -66,6 +67,18 @@ def _call_targets(store: Store, binary_id: int) -> list[int]:
     return out
 
 
+def next_round(store: Store, binary_id: int, tried: set[int]) -> list[int]:
+    """Direct call targets in no function that an earlier round did not try: the calls of the functions
+    that round created (the store has been re-read)."""
+    return [a for a in _call_targets(store, binary_id) if a not in tried]
+
+
+def merge(total: dict[str, Any], r: dict[str, Any]) -> None:
+    """Add the summary ``r`` of a later round to ``total`` (requested, created, skipped, failed, reasons)."""
+    total["requested"] = int(total.get("requested") or 0) + int(r.get("requested") or 0)
+    _merge(total, r)
+
+
 def _merge(total: dict[str, Any], r: dict[str, Any]) -> None:
     for k in ("created", "skipped", "failed"):
         total[k] += int(r.get(k) or 0)
@@ -77,8 +90,10 @@ def _merge(total: dict[str, Any], r: dict[str, Any]) -> None:
 
 def run(store: Store, binary_id: int, worker: Any, program: str,
         recover: Callable[[], None] | None = None, log: Callable[[str], None] | None = None,
-        progress: Callable[[int, int], None] | None = None) -> dict[str, Any]:
-    """Call ``create_functions`` for the candidates of one binary in chunks of ``BATCH`` (one Ghidra
+        progress: Callable[[int, int], None] | None = None,
+        addresses: list[int] | None = None) -> dict[str, Any]:
+    """Call ``create_functions`` for the candidates of one binary (or, with ``addresses``, those of them
+    in that list: a later round) in chunks of ``BATCH`` (one Ghidra
     transaction and save per chunk, the conventions pass only with the last); returns the merged summary
     (created, skipped, failed, reasons, requested). Does not touch the version meta.
 
@@ -87,6 +102,9 @@ def run(store: Store, binary_id: int, worker: Any, program: str,
     candidates still missing are sent once more. A second exit raises."""
     say = log or (lambda _msg: None)
     cands = candidates(store, binary_id)
+    if addresses is not None:
+        keep = set(addresses)
+        cands = [a for a in cands if a in keep]
     total: dict[str, Any] = {"requested": len(cands), "created": 0, "skipped": 0, "failed": 0,
                              "reasons": {}, "sample": {}}
     retried = False
@@ -106,7 +124,7 @@ def run(store: Store, binary_id: int, worker: Any, program: str,
             say(f"worker lost during create_functions ({e.code}: {e.message}) after {done} of "
                 f"{len(cands)} addresses; restarting and retrying the rest")
             recover()
-            pending = candidates(store, binary_id)      # the chunks that were saved are indexed now
+            pending = [a for a in candidates(store, binary_id) if addresses is None or a in keep]      # the chunks that were saved are indexed now
             total["requested"] = done + len(pending)
             continue
         _merge(total, r)

@@ -36,8 +36,10 @@ about 2.5 min each); KeePass takes about 30 s. The run is serial.
 
 ## Known gaps found by the suite
 
-- Fix pass R4: a fresh index of Tile Studio still has about 97 direct call targets without
-  a function (for example `0x00402cbc`, a real FPU routine that on-demand creation makes).
-  No test asserts it now (cut from the suite); `fnfix._call_targets(store, id)` counts them.
+- Fix pass R4 (fixed, `FIX_VERSION` 7): the pass ran once, so the calls of the 1289 functions it created
+  left about 97 direct call targets without a function (for example `0x00402cbc`). It now runs up to
+  `MAX_ROUNDS` more rounds over the new call targets (`Indexer.create_missing_functions`). What stays are
+  call targets inside an instruction (`inside_instruction`, not code entries). `test_rd_tilestudio.py` asserts
+  at most 10 are left; `fnfix._call_targets(store, id)` counts them.
 - .NET race (`UNIQUE constraint failed: dn_field`) was found here on code before 0.1.0;
   0.1.0 fixes it (one writer per managed binary). The fixture has no retry.

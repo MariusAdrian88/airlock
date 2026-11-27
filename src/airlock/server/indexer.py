@@ -651,6 +651,7 @@ class Indexer:
             self.ensure_open(project, wait_s=0)
             self.reextract_code(store, b, program)
 
+        tried = set(fnfix.candidates(store, b.id))      # later rounds do not send these again
         try:
             res = fnfix.run(store, b.id, self.worker, program, recover=recover, log=plog.info,
                             progress=progress)
@@ -664,6 +665,19 @@ class Indexer:
         # died before the index was refreshed (seen once on a Delphi DLL) - read the functions back too
         if res["created"] or (res.get("reasons") or {}).get("exists"):
             self.reextract_code(store, b, program)
+            last = res["created"]
+            for _ in range(fnfix.MAX_ROUNDS):     # the new functions call routines Ghidra had no function for
+                if not last:
+                    break
+                more = fnfix.next_round(store, b.id, tried)
+                if not more:
+                    break
+                tried.update(more)
+                r = fnfix.run(store, b.id, self.worker, program, recover=recover, log=plog.info, addresses=more)
+                fnfix.merge(res, r)
+                last = int(r["created"])
+                if last:
+                    self.reextract_code(store, b, program)
         fnfix.record(store, b.id, res)
         logs.project_log(self.paths(project).logs).info(
             "missing functions of %s: %s of %s created, %s failed (%.0fs)", b.name,
