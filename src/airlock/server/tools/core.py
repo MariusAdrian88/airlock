@@ -301,6 +301,9 @@ def _library_name_hits(bd: Bound, query: str, fetch: int,
         fn = bd.store.function_at(bd.binary.id, addr)
         if fn is None or fn.is_external or not fn.name.startswith("FUN_"):
             continue
+        at = f" {bd.addr(addr)} "
+        if any(at in x + " " and "(Delphi " in x for _, x in groups.get("function", [])):
+            continue            # the published-method line of this address is already there
         seq += 1
         n += 1
         groups.setdefault("function", []).append(

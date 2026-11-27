@@ -28,20 +28,61 @@ RELABEL_TOOLS = frozenset({
 
 
 @functools.lru_cache(maxsize=16)
-def _unique(text: str) -> dict[int, str]:
+def _parsed(text: str) -> dict[int, str]:
     parsed = {}
     for a, n in idr._parse_hits(text).items():
         alts = n.split(" | ")
         parsed[a] = alts[-1] if len({x.casefold() for x in alts}) == 1 else n      # FPC_X | fpc_x: one name
+    return parsed
+
+
+def _only(parsed: dict[int, str]) -> dict[int, str]:
     count: dict[str, int] = {}
     for names in parsed.values():
         count[names] = count.get(names, 0) + 1
     return {a: n for a, n in parsed.items() if n and not _BAD.search(n) and count[n] == 1}
 
 
+def _unique(text: str) -> dict[int, str]:
+    return _only(_parsed(text))
+
+
+_PUB_CACHE: dict[tuple, dict[int, str]] = {}
+
+
+def published(store, binary_id: int) -> dict[int, str]:
+    """{entry: Class.Method} of the published methods of a Delphi / FPC binary (event handlers included: they
+    are published methods, ``dl_method`` kind ``published``). An address with two names is left out."""
+    try:
+        stamp = store.db.execute("SELECT COUNT(*), MAX(rowid), SUM(addr) FROM dl_method WHERE binary_id=?",
+                                 (binary_id,)).fetchone()
+        key = (id(store), binary_id, *tuple(stamp))
+        if key in _PUB_CACHE:
+            return _PUB_CACHE[key]
+        rows = store.db.execute(
+            "SELECT m.addr, c.name || '.' || m.name FROM dl_method m JOIN dl_class c ON c.binary_id=m.binary_id "
+            "AND c.vmt=m.vmt WHERE m.binary_id=? AND m.kind='published' AND m.name<>'' AND m.addr<>0 "
+            "ORDER BY m.addr, c.vmt", (binary_id,)).fetchall()
+    except Exception:  # noqa: BLE001  an index without the Delphi tables
+        return {}
+    out: dict[int, str] = {}
+    bad: set[int] = set()
+    for a, n in rows:
+        if out.setdefault(a, n) != n:
+            bad.add(a)
+    got = {a: n for a, n in out.items() if a not in bad}
+    if len(_PUB_CACHE) >= 8:
+        _PUB_CACHE.clear()
+    _PUB_CACHE[key] = got
+    return got
+
+
 def labels(store, binary_id: int) -> dict[int, str]:
-    """{entry: name} of the functions with one unique library name."""
-    return _unique(store.get_meta(f"{idr.HITS_META}:{binary_id}") or "")
+    """{entry: name} of the functions with one unique name: IDR / sigdb / WARP name, or the published method
+    name of a Delphi class (event handlers: ``TMainForm.Open1Click``), which wins over a library name."""
+    merged = dict(_parsed(store.get_meta(f"{idr.HITS_META}:{binary_id}") or ""))
+    merged.update(published(store, binary_id))
+    return _only(merged)
 
 
 def relabel(text: str, per_binary: list[tuple[dict[int, str], int]]) -> str:

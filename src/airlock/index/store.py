@@ -15,7 +15,7 @@ from typing import Any
 
 from airlock.index.migrations import MIGRATIONS
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 US_BASE = 1 << 48          # .NET #US strings live in their own address window (space ``us``): above any mapped image
 DN_METHOD_LO, DN_METHOD_HI = 0x06000000, 0x07000000   # MethodDef metadata tokens (P/Invoke thunks)
 

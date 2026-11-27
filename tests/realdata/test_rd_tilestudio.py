@@ -72,3 +72,22 @@ def test_delphi_rtl_helpers_are_named_and_their_calls_show_the_arguments(target_
     assert re.search(r"bVar\d = FUN_004051e8\(", cmp_) and re.search(r"if \(bVar\d\) break;", cmp_), cmp_
     nested = core.function(ctx, "0x004ae4e4")                       # tsp_read_i32, nested in the loader
     assert "parent_frame" in nested and "param_4" not in nested, nested
+
+
+def test_form_fields_property_values_and_handler_names(target_world):
+    """Recon fixes 4 and 5: a field offset of the main form is labelled with its component, the forms show
+    DFM property values (the Filter order of the dialogs), and an event handler that is still FUN_ shows its
+    method name in `callgraph`, `xrefs` and `function`."""
+    from airlock.server import registry
+    from airlock.server.tools import delphi as dt
+    ctx, _, _ = target_world
+    st, bid = _store(ctx)
+    call = lambda name, *a, **k: registry.call(ctx, name, *a, **k)      # noqa: E731  with the display names
+    code = call("function", "0x004ae5bc")
+    assert re.search(r"local_\d+\[0x19c\]/\*OpenDialog\*/", code), code     # 0x19c * 4 = 0x670: TMainForm.OpenDialog
+    tree = dt.delphi_forms(ctx, form="TMainForm", budget=20000)
+    assert re.search(r"ExportMapDialog: TSaveDialog Filter='Maps \(8 bit, 0 based\)\|\*\.\*\|", tree), tree
+    assert "Icon.Data=<766 bytes>" in tree
+    assert st.function_at(bid, 0x004ae5bc).name.startswith("FUN_")        # no rename in a fresh index
+    assert call("xrefs", "0x004ae5bc").startswith("xrefs to TMainForm.Open1Click (0x004ae5bc)")
+    assert call("callgraph", "0x004ae5bc").startswith("callees of TMainForm.Open1Click (0x004ae5bc)")

@@ -205,9 +205,13 @@ def delphi_forms(ctx: ServerContext, form: str = "", binary: str = "", cursor: s
     if f["caption"]:
         head += f" {_quote(f['caption'])}"
     lines.append(f"{head} components {f['ncomp']} events {f['nevents']}")
+    root = bd.store.db.execute("SELECT props FROM dl_component WHERE binary_id=? AND form=? AND seq=0",
+                               (bd.binary.id, f["res_name"])).fetchone()
+    if root and root["props"]:
+        lines.append(f"  {root['props']}")
     for r in bd.store.db.execute(
-            "SELECT seq, depth, name, class, flags, caption FROM dl_component WHERE binary_id=? AND form=? "
-            "AND seq>0 ORDER BY seq", (bd.binary.id, f["res_name"])):
+            "SELECT seq, depth, name, class, flags, caption, props FROM dl_component WHERE binary_id=? "
+            "AND form=? AND seq>0 ORDER BY seq", (bd.binary.id, f["res_name"])):
         line = "  " * r["depth"] + f"{r['name']}: {r['class']}"
         if r["caption"]:
             line += f" {_quote(r['caption'])}"
@@ -215,6 +219,8 @@ def delphi_forms(ctx: ServerContext, form: str = "", binary: str = "", cursor: s
             line += f" {r['flags']}"
         if ev_by.get(r["seq"]):
             line += f" events {ev_by[r['seq']]}"
+        if r["props"]:
+            line += f" {r['props']}"
         lines.append(line)
     return fit_lines(lines, bud, "code", tool="delphi_forms", args=args)[0]
 
@@ -286,6 +292,11 @@ def delphi_events(ctx: ServerContext, form: str = "", component: str = "", binar
             rows = sel
         head = f"{_prefix(bd, several)}{f['class']} events {len(rows)}"
         lines.append(head + (f" of {total} (component '{component.strip()}')" if cwant else ""))
+        for cn in dict.fromkeys(r["cname"] for r in rows if r["cname"]) if cwant else ():
+            pr = bd.store.db.execute("SELECT class, props FROM dl_component WHERE binary_id=? AND form=? "
+                                     "AND name=? AND seq>0 LIMIT 1", (bd.binary.id, f["res_name"], cn)).fetchone()
+            if pr and pr["props"]:
+                lines.append(f"  {cn}: {pr['class']} {pr['props']}")
         lines += ["  " + _event_line(bd, r, False) for r in rows]
         if not rows:
             lines.append("  no event handlers")

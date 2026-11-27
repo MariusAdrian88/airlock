@@ -1141,3 +1141,47 @@ Items 1 and 2 of "Fixes from the reconstruction run" (Tile Studio 2.55, a Delphi
   varargs flag (no such call in Tile Studio, not seen working); nested procedures are marked, not renamed or linked to
   the parent's locals (`parent_frame + -0x14c` stays); `@LStrCat3` of Delphi 2007 (48 bytes) is still unnamed (no
   database for that compiler); the other flag routines (`PStrCmp`, `WStrCmp`) were below 3 calls here.
+
+## Recon fixes 4 and 5 (Delphi)
+
+Items 4 and 5 of "Fixes from the reconstruction run" (Tile Studio 2.55).
+
+- **Cause 4.** `dl_field` already held the published fields (offset, name, type) of every class, and
+  `vcallnames.Resolver` already knew the class of `this` / locals / fields, but nothing printed the field name.
+  The DFM parser read all property values and dropped them (only `caption` was stored).
+- **Change 4.** (a) `vcallnames._field_refs` (display only, in `annotate`): `(obj + N)` and `obj[N]` whose object
+  has a known class get `/*FieldName*/` when the class (or an ancestor) has a field at the byte offset. N is scaled
+  by the pointer type from the declaration (`int *local_154` -> x4, `void *` -> x1; Ghidra prints element indexes:
+  the `0x4a0` of the asm is `local_154[0x128]` in the C). `DbClasses.field_name`. (b) `dl_component.props`
+  (schema v17, `ALTER TABLE`, `DELPHI_VERSION` 10: projects re-derive once): `delphi.props_summary` keeps string,
+  int, bool, enum, set, float values, binary data as `<N bytes>`, lists/collections as `[N items]`; layout props
+  (`Left`, `Top`, `Width`, `Height`, `TabOrder`, `Font.*` ...), events and the caption property shown already are
+  left out; cut at 600 characters per component, strings at 120. `delphi_forms <form>` prints it after each
+  component (and the form's own on a line under the header); `delphi_events form= component=` adds one
+  `Name: Class props` line. `delphi_events` without a component names no props (the listing would triple).
+- **Cause 5.** `libnames.labels` (the one source of display names for `FUN_` tokens in all RELABEL tools) knew only
+  IDR / sigdb / WARP hits; event handlers are published methods in `dl_method`, which only `function` hints and
+  `search` (single token, `_qt_method_hits`) read.
+- **Change 5.** `libnames.published` adds `Class.Method` of every `dl_method` kind `published` (so every event
+  handler); published names win over IDR names, an address with two names and a name used by two addresses are
+  dropped (existing uniqueness rule); cached per store by a stamp of `dl_method`. No Ghidra rename: the project's
+  names stay the agent's and the user's, a rename would have to follow every re-derive and would need its own
+  `name_state` rule, and the display layer already is the shared source (`callgraph`, `xrefs`, `search`,
+  `function`, `strings`, `vtable` ... plus `vcallnames` helper lookup). `search` skips the `(library name)` line
+  of an address that has a `(Delphi published)` line.
+- **Evidence (own copy of the recon project, `scratchpad\f45`).** The copy's `0x4ae5bc` is already renamed
+  `tsp_load` by the agent (name wins, as designed); an un-renamed handler, `0x48ebe0`: `xrefs to FUN_0048ebe0` ->
+  `xrefs to TImportTiles.UpdatePreview (0x0048ebe0)`, callers `TImportTiles.FormShow`, `callgraph` header the same.
+  `function 0x4ae5bc`: `(void *)local_154[0x19c]` -> `local_154[0x19c]/*OpenDialog*/`, `local_154[0x10f]/*ProgressBar*/`,
+  `local_154[0x128]/*Tab*/`, `local_154[0x209]/*aa2*/` (0x1d7 `SmoothPalette1` ...). `delphi_forms TMainForm`:
+  `ExportMapDialog: TSaveDialog Filter='Maps (8 bit, 0 based)|*.*|Maps (8 bit, 1 based)|*.*|...' Options=[ofOverwritePrompt,...]`,
+  `Icon.Data=<766 bytes>`. The recon spec's `SaveDialog1` is `SaveDialog` / `ExportMapDialog` in this binary.
+- Tests: `tests/test_vcallnames.py::test_form_field_offsets_are_labelled_with_the_component_name`,
+  `tests/test_libnames.py::test_published_method_names_replace_fun_tokens`,
+  `tests/test_delphi.py::test_component_property_values_in_forms_and_events`,
+  `tests/realdata/test_rd_tilestudio.py::test_form_fields_property_values_and_handler_names`.
+- **Open.** Fields at offsets with no published name (private fields such as `+0xbe4`) stay unlabelled; the
+  receiver must resolve to one class (a plain `FUN_` procedure with a form parameter does not unless all callers pass
+  the same form); `(char *)x + N` casts are not matched; a `Filter` longer than 120 characters is cut with `…`
+  (the full value needs the DFM bytes; `strings` finds the literal only when the DFM stores it as ASCII text);
+  collection items (`Panels`, `Columns`) show their count only.

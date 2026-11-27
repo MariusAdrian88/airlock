@@ -307,3 +307,12 @@ def _v16(db: sqlite3.Connection) -> None:
 
 
 MIGRATIONS.setdefault(16, _v16)
+
+
+def _v17(db: sqlite3.Connection) -> None:
+    """``dl_component.props``: selected DFM property values (derived, server/delphi.py)."""
+    if not any(r[1] == "props" for r in db.execute("PRAGMA table_info(dl_component)")):
+        db.execute("ALTER TABLE dl_component ADD COLUMN props TEXT NOT NULL DEFAULT ''")
+
+
+MIGRATIONS.setdefault(17, _v17)

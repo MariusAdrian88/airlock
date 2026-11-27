@@ -236,3 +236,21 @@ def test_plain_x64_virtual_calls_get_a_slot_comment():
     assert "(**(code **)*local_18)/*TFormMain vslot 0*/(local_18)" in out
     assert "0x18))/*TFormMain vslot 3*/(local_18)" in out
     assert "0xa10))/*TFormMain vslot 322*/(local_18" in out
+
+
+class FieldFake(Fake):
+    def field_name(self, vmt, offset):
+        return {0x4a0: "SaveDialog1", 0xbe4: "Count"}.get(offset) if vmt == 0x500000 else None
+
+
+def test_form_field_offsets_are_labelled_with_the_component_name():
+    """Recon fix 4: ``this + 0x4a0`` and an ``int *`` index (0x128 * 4 = 0x4a0) name the published field."""
+    c = ("void FUN_x(void *param_1)\n{\n  int *local_154;\n  void *p;\n\n  local_154 = param_1;\n"
+         "  p = *(void **)(param_1 + 0x4a0);\n  a = local_154[0x128];\n  b = (int *)(local_154 + 0x2f9);\n"
+         "  c = local_154[0x129];\n  d = foo(param_1 + 0x4a0);\n}\n")
+    out = V.annotate(c, FieldFake())
+    assert "*(void **)(param_1 + 0x4a0)/*SaveDialog1*/;" in out
+    assert "a = local_154[0x128]/*SaveDialog1*/;" in out
+    assert "(local_154 + 0x2f9)/*Count*/" in out
+    assert "local_154[0x129];" in out and "foo(param_1 + 0x4a0);" in out        # no field there / a call argument
+    assert "/*SaveDialog1*/" not in V.annotate(c, Fake())                      # a class table without names

@@ -470,6 +470,7 @@ CREATE TABLE dl_component (
   class         TEXT NOT NULL,
   flags         TEXT NOT NULL DEFAULT '',   -- inherited, inline
   caption       TEXT NOT NULL DEFAULT '',
+  props         TEXT NOT NULL DEFAULT '',   -- selected DFM property values (v17)
   PRIMARY KEY (binary_id, form, seq)
 );
 CREATE TABLE dl_event (

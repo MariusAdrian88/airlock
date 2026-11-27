@@ -114,3 +114,24 @@ def test_search_finds_a_library_name_of_a_fun_function(tmp_path):
     st.set_meta(f"idr_hits:{bid}", "10002000\tSystem.@BlockWrite")
     out = core.search(ctx, "BlockWrite")
     assert "System.@BlockWrite" in out and "(library name)" in out
+
+
+def test_published_method_names_replace_fun_tokens():
+    """Recon fix 5: an event handler (published method) that is still FUN_ shows as Class.Method in every
+    relabelled tool; a name that two addresses share is dropped, and the published name wins over an IDR name."""
+    from airlock.index.store import Store
+    st = Store(":memory:")
+    a = st.upsert_binary("a" * 64, "a.exe", pointer_size=4)
+    with st.db:
+        for vmt, name in ((0x500000, "TMainForm"), (0x510000, "TOther")):
+            st.db.execute("INSERT INTO dl_class(binary_id, vmt, name, size) VALUES (?,?,?,?)", (a, vmt, name, 8))
+        for vmt, name, addr in ((0x500000, "Open1Click", 0x4ae5bc), (0x500000, "Dup", 0x401000),
+                                (0x500000, "Dup", 0x401100), (0x510000, "Other", 0x401200)):
+            st.db.execute("INSERT INTO dl_method(binary_id, vmt, kind, slot, name, addr) VALUES (?,?,?,?,?,?)",
+                          (a, vmt, "published", -1, name, addr))
+    st.set_meta(f"idr_hits:{a}", "4ae5bc\tOther.Name\n402000\tSystem.Foo")
+    assert libnames.labels(st, a) == {0x4ae5bc: "TMainForm.Open1Click", 0x402000: "System.Foo",
+                                   0x401200: "TOther.Other"}
+    ctx = _Ctx(st)
+    out = libnames.Display(ctx, None, [(st, st.get_binary_by_id(a))])("callee FUN_004ae5bc(1) xref thunk_FUN_004ae5bc")
+    assert out == "callee TMainForm.Open1Click/*0x004ae5bc*/(1) xref thunk_TMainForm.Open1Click"

@@ -49,7 +49,7 @@ from airlock.server.cpp import Image
 
 log = logging.getLogger("airlock")
 
-DELPHI_VERSION = 9          # 9: FPC 3.0 interface entries (direct pointers), interface names from the type info; 4: Free Pascal classes; 5: FPC message / interface / init tables, virtual names; 6: FPC interface method names; 7: Delphi dynamic method table (kind 'dynamic'); 8: interface tables (kinds 'interface-tab/-table/-target'), header and empty-stub rows
+DELPHI_VERSION = 10          # 9: FPC 3.0 interface entries (direct pointers), interface names from the type info; 4: Free Pascal classes; 5: FPC message / interface / init tables, virtual names; 6: FPC interface method names; 7: Delphi dynamic method table (kind 'dynamic'); 8: interface tables (kinds 'interface-tab/-table/-target'), header and empty-stub rows
 DELPHI_META = "delphi_version"     # meta key prefix; the full key is ``delphi_version:<binary id>``
 
 MAX_VIRTUAL = 1024                 # virtual method slots read per class
@@ -1482,6 +1482,56 @@ def walk(root: Component):
     return out
 
 
+_SKIP_PROPS = frozenset({"left", "top", "width", "height", "clientwidth", "clientheight", "taborder", "tabstop",
+                         "parentfont", "parentcolor", "parentshowhint", "textheight", "pixelsperinch",
+                         "designsize", "explicitleft", "explicittop", "explicitwidth", "explicitheight"})
+PROPS_MAX = 600          # characters of the property summary kept per component
+_STR_MAX = 120
+
+
+def _prop_text(p: Prop) -> str | None:
+    """``Name=value`` of a property worth showing; None for layout, events and values with no short form."""
+    n = p.name
+    if n.lower() in _SKIP_PROPS or n.lower().startswith("font.") or is_event(p):
+        return None
+    k, v = p.kind, p.value
+    if k == "str":
+        t = str(v).replace(chr(13), "").replace(chr(10), "|")
+        return f"{n}='{t if len(t) <= _STR_MAX else t[:_STR_MAX - 1] + chr(8230)}'"
+    if k in ("int", "bool", "ident"):
+        return f"{n}={'True' if v is True else 'False' if v is False else v}"
+    if k == "float" or k == "currency":
+        return f"{n}={v:g}"
+    if k == "set":
+        return f"{n}=[{','.join(v)}]"
+    if k == "binary":
+        return f"{n}=<{len(v)} bytes>"
+    if k in ("list", "collection"):
+        return f"{n}=[{len(v)} items]"
+    return None
+
+
+def props_summary(c: "Component") -> str:
+    """Selected property values of a component: strings, numbers, booleans, enums, sets; binary data as its
+    size. The caption property that the form listings show on their own is left out."""
+    cap = next((n for n in ("Caption", "Text", "Title", "Hint")
+                if (q := c.prop(n)) is not None and q.kind == "str" and q.value), "")
+    out: list[str] = []
+    size = 0
+    for p in c.props:
+        if p.name == cap:
+            continue
+        t = _prop_text(p)
+        if t is None:
+            continue
+        if size + len(t) > PROPS_MAX:
+            out.append(chr(8230))
+            break
+        out.append(t)
+        size += len(t) + 1
+    return " ".join(out)
+
+
 def is_event(p: Prop) -> bool:
     return p.kind == "ident" and len(p.name.split(".")[-1]) > 2 and p.name.split(".")[-1].startswith("On") \
         and p.name.split(".")[-1][2].isupper()
@@ -1615,9 +1665,10 @@ def store_rows(store: Store, binary_id: int, classes: list[DlClass], forms: list
                  "inherited" if f.root.inherited else ""))
             db.executemany(
                 "INSERT OR REPLACE INTO dl_component(binary_id, form, seq, parent, depth, name, class, flags, "
-                "caption) VALUES (?,?,?,?,?,?,?,?,?)",
+                "caption, props) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 [(binary_id, f.res_name, s, p, d, c.name, c.cls,
-                  ("inherited " if c.inherited else "") + ("inline" if c.inline else ""), c.caption)
+                  ("inherited " if c.inherited else "") + ("inline" if c.inline else ""), c.caption,
+                  props_summary(c))
                  for s, p, d, c in rows])
             db.executemany(
                 "INSERT INTO dl_event(binary_id, form, seq, prop, handler, owner, addr) VALUES (?,?,?,?,?,?,?)",

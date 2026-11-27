@@ -710,3 +710,23 @@ def test_dynamic_method_table(tmp_path, psize):
     assert got["TBase"] == [(-1, pe.code["TBase.dyn_Dyn"]), (-3, pe.code["TBase.dyn_Other"])]
     assert got["TKid"] == [(-1, pe.code["TKid.dyn_Dyn"])] and got["TObject"] == []
     assert by["TBase"].nvirtual == 0
+
+
+def test_component_property_values_in_forms_and_events(proj):
+    """Recon fix 4: strings, numbers, booleans, enums, sets and binary sizes of the DFM show on the component line."""
+    root = delphi.parse_dfm(dfm(comp("TSaveDialog", "SaveDialog1", b"".join([
+        prop("Left", "int", 5), prop("Filter", "str", "Tile (*.tsp)|*.tsp"), prop("FilterIndex", "int", 1),
+        prop("Options", "set", ["ofOverwritePrompt", "ofHideReadOnly"]), prop("Title", "str", "Save"),
+        prop("Picture.Data", "binary", b"\x00" * 7), prop("Enabled", "bool", False), prop("OnShow", "ident", "H"),
+        prop("Columns", "coll", [(0, prop("Title", "str", "A"))]), prop("Kind", "ident", "bkOK")]))))
+    assert delphi.props_summary(root) == ("Filter='Tile (*.tsp)|*.tsp' FilterIndex=1 "
+                                          "Options=[ofOverwritePrompt,ofHideReadOnly] Picture.Data=<7 bytes> "
+                                          "Enabled=False Columns=[1 items] Kind=bkOK")
+    ctx, st, bid, pe = proj
+    assert delphi.props_summary(delphi.parse_dfm(MAIN_DFM).children[2]) == "Align=alTop"
+    tree = dtools.delphi_forms(ctx, form="TMainForm").splitlines()
+    assert any(ln.startswith("  Panel1: TPanel") and ln.endswith(" Align=alTop") for ln in tree)
+    one = dtools.delphi_events(ctx, form="TMainForm", component="Button1")
+    assert "TButton" not in one                                       # no properties: no extra line
+    st.db.execute("UPDATE dl_component SET props='Flat=True' WHERE binary_id=? AND name='Button1'", (bid,))
+    assert "  Button1: TButton Flat=True" in dtools.delphi_events(ctx, form="TMainForm", component="Button1")

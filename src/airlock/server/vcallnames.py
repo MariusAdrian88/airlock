@@ -301,6 +301,63 @@ _DYNA_NAME = re.compile(r"@(?:Call|Find)Dyna(?:Inst|Class)$")
 _VMTREF = re.compile(r"&\s*\w*?_?([0-9a-fA-F]{6,16})\b(?!/\*)")
 
 
+_FIELD_REF = re.compile(r"\(\s*(\w+)\s*\+\s*(0x[0-9a-fA-F]+|\d+)\s*\)|(?<![\w\]])(\w+)\[(0x[0-9a-fA-F]+|\d+)\](?!\[)")
+_DECL = r"(?:^|[(,;{{ 	])((?:const\s+)?[A-Za-z_][\w ]*?)\s*(\*+)\s*{name}\s*[;,)=\[]"
+_ELEM = {1: ("char", "uchar", "byte", "undefined1", "bool", "undefined", "int1", "sbyte"),
+         2: ("short", "ushort", "word", "undefined2", "wchar_t", "wchar16"),
+         4: ("int", "uint", "undefined4", "float", "long", "ulong", "dword", "int4", "code"),
+         8: ("longlong", "ulonglong", "undefined8", "double", "qword", "int8")}
+
+
+def _elem_size(c_text: str, name: str, psize: int) -> int | None:
+    """Byte size of what ``name`` points to, from its declaration (``int *local_154;`` -> 4, ``void *p`` -> 1:
+    Ghidra prints byte offsets on ``void *``); None when no declaration is found."""
+    m = re.search(_DECL.format(name=re.escape(name)), c_text)
+    if not m:
+        return None
+    if len(m.group(2)) > 1:
+        return psize
+    base = re.sub(r"(?:const|struct|unsigned|signed)\s*", "", m.group(1)).strip()
+    if base == "void":
+        return 1
+    for size, names in _ELEM.items():
+        if base in names:
+            return size
+    return None
+
+
+def _field_refs(c_text: str, cls: Classes, rs: "Resolver | None"):
+    """(position after the expression, field name) of every ``(obj + N)`` / ``obj[N]`` whose object has a known
+    class with a published field at the byte offset (``*(int *)(this + 0x4a0)``, ``local_154[0x128]`` with
+    ``int *local_154`` -> ``SaveDialog1``). N counts elements of the pointer type of ``obj``."""
+    name_of = getattr(cls, "field_name", None)
+    if name_of is None:
+        return []
+    out = []
+    for m in _FIELD_REF.finditer(c_text):
+        var = m.group(1) or m.group(3)
+        before = c_text[:m.start()].rstrip()[-1:]
+        if m.group(1) and before not in (")", "&", ",", "=", "("):
+            continue
+        if c_text.startswith("/*", m.end()):
+            continue
+        size = _elem_size(c_text, var, cls.psize)
+        if size is None:
+            continue
+        off = int(m.group(2) or m.group(4), 0) * size
+        if off < cls.psize:
+            continue
+        if rs is None:
+            rs = Resolver(c_text, cls)
+        vmts = rs.classes(var, m.start())
+        if not vmts:
+            continue
+        names = {name_of(v, off) for v in vmts}
+        if len(names) == 1 and None not in names:
+            out.append((m.end(), names.pop()))
+    return out
+
+
 def annotate(c_text: str, cls: Classes) -> str:
     """``c_text`` with a comment after every virtual-call stub name, dynamic-call name and VMT address."""
     ins: list[tuple[int, str]] = []
@@ -350,6 +407,8 @@ def annotate(c_text: str, cls: Classes) -> str:
         name = cls.method(v, -1)[0] if v is not None else ""
         if name:
             ins.append((m.end(), f"/*{name}*/"))
+    for pos, name in _field_refs(c_text, cls, rs):
+        ins.append((pos, f"/*{name}*/"))
     for pos, text in sorted(ins, reverse=True):
         text0 = text0[:pos] + text + text0[pos:]
     return text0
@@ -405,6 +464,19 @@ class DbClasses:
                 t = self._q("SELECT vmt FROM dl_class WHERE binary_id=? AND name=? ORDER BY vmt LIMIT 1", r[0][0])
                 return t[0][0] if t else None
         return None
+
+    def field_name(self, vmt: int, offset: int) -> str | None:
+        """Name of the published field at ``offset`` of the class or its nearest ancestor that has one."""
+        key = ("fn", vmt, offset)
+        if key not in self._cache:
+            self._cache[key] = None
+            for v in self._chain(vmt):
+                r = self._q("SELECT f.name FROM dl_field f WHERE f.binary_id=? AND f.vmt=? AND f.offset=? LIMIT 1",
+                            v, offset)
+                if r:
+                    self._cache[key] = r[0][0]
+                    break
+        return self._cache[key]
 
     def class_at(self, addr: int) -> int | None:
         return addr if self._q("SELECT 1 FROM dl_class WHERE binary_id=? AND vmt=?", addr) else None
