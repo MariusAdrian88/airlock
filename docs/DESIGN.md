@@ -56,24 +56,34 @@ MCP client (Claude Code, OpenCode, ...)
 airlock server  (CPython, no JVM)
    │  - config, tool registry, budgets, cursors
    │  - SQLite index (read/write)
-   │  - non-Ghidra backends: .NET metadata, file formats, PE resources
+   │  - non-Ghidra analyzers: .NET metadata, file formats, PE resources, C++/Delphi/Qt tables
    │
    │  stdio, JSON lines (internal protocol, §8)
    ▼
 airlock worker  (CPython + PyGhidra → JVM)
-   - one per active project
-   - owns the Ghidra project lock
+   - one per server; it has one Ghidra project open at a time
+   - owns the Ghidra project lock of that project
    - import, analysis, decompilation, Ghidra writes
 ```
 
 Why two processes:
 
 - A JVM crash, a hung decompile or an out-of-memory error kills the worker,
-  not the MCP server. The server reports the failure and restarts the worker.
+  not the MCP server. The server reports the failure (`worker_exited`) and
+  starts a new worker at the next request that needs it.
 - The server answers cached queries instantly while the worker is busy with a
   long analysis or a background decompile pass.
 - The server starts without a JVM, so tool listing and index-only queries are
   fast.
+
+One worker serves all projects of a server. The server owns one `WorkerClient`.
+When a request needs another project, the server opens that Ghidra project in
+the same worker, under a switch lock. A queue job (an import or an analysis)
+keeps the open project until it ends. A session read for another project waits
+up to `session_wait_s` (120 s) for that job, then returns `error busy` with the
+time that is left. A request that does not answer within its time limit makes the
+server kill the worker (`error timeout`); the next request starts a new one.
+There is no ping (§8).
 
 Why PyGhidra instead of a socket script inside Ghidra (the approach of
 IDA-Ghidra-bridge): no GUI, no `analyzeHeadless` script loop, no port
@@ -85,30 +95,36 @@ bridge (xrefs, vtables, RTTI, renames) is ported into the worker, with the
 
 ```
 airlock/
-  cli.py                  # airlock serve | init | doctor (later: close, export-spec)
-  config/                 # jsonc loading, keys (single source), generated template, overlays, upgrade
+  cli.py                  # airlock serve | init | config | doctor | spec-approve | delphi-sigs
+  doctor.py, ghidra_install.py, projects.py, logs.py, paths.py
+  config/                 # jsonc loading, keys (single source), catalog, generated template, overlays, upgrade
   server/
     app.py                # MCP server, tool registration from enabled sets
     budget.py             # token estimation, truncation, cursors
     selectors.py          # name/address resolution rules (§7.3)
-    tools/                # one module per tool set
+    roles.py              # roles, profiles, tools open before a bind
+    indexer.py            # analysis queue, worker session switch, index derivation
+    tools/                # one module per tool set (registered with @tool)
+    *.py                  # analyzers and helpers that need no JVM: cpp, mfc, qt, delphi*,
+                          # dotnet*, peres, fileformat, specs, clusters, features, ...
   index/
     schema.sql
     migrations/
     store.py
-  server/fileformat.py    # olefile, hexdump, diff, record guessing
   worker/
-    main.py               # PyGhidra entry, request loop
-    ghidra_ops/           # functions, decompile, xrefs, types, writes
-    analyzers/            # msvc_rtti, mfc, qt, delphi
-  backends/
-    dotnet.py             # dnfile + ilspycmd
-    pe.py                 # pefile: resources, version info, imports
+    main.py               # PyGhidra entry, request loop, ops
+    client.py             # the server side of the protocol
+    protocol.py, pool.py, rwlock.py
+    ghidra_ops/           # import, analysis, extract, decompile, types, annotate, dataflow, ...
   win/
     jobobject.py          # kill-on-close job object
     drives.py             # network-drive check for the data dir
 THIRD_PARTY_NOTICES.md
 ```
+
+The analyzers (MSVC RTTI, MFC, Qt, Delphi, .NET) run in the server process on
+rows that the worker extracted. They are modules in `server/`, not in the worker.
+There is no `worker/analyzers/` and no `backends/` folder.
 
 ### Dependencies
 
@@ -132,8 +148,8 @@ THIRD_PARTY_NOTICES.md
 |---|---|
 | Global config | `%APPDATA%\airlock\config.jsonc` |
 | Project folders | `projects_root` (default `%USERPROFILE%\airlock-projects`), one folder per program, §4 |
-| Machine data (logs, cursors, caches not tied to a project) | `%LOCALAPPDATA%\airlock\` unless `index_dir` is set |
-| Project overlay | `<project folder>\airlock-project.jsonc` (the `settings` key) |
+| Machine data (logs, caches not tied to a project) | `%LOCALAPPDATA%\airlock\` unless `index_dir` is set |
+| Project overlay | `<project folder>\airlock-project.jsonc` (the `settings` key). **Not built:** the server does not load it. A file is read only by `airlock config --overlay <file>` and by `load_config(project_overlay=...)`. The manifest has an empty `settings` object |
 
 `projects_root` must be on a local disk (Ghidra projects on network drives
 are unreliable); `doctor` checks it with `win/drives.py`.
@@ -167,10 +183,10 @@ back from the generated text, and tests check that the template documents
 every key, once, with the right default.
 
 Keys: `config_version`; locations `ghidra_dir`, `jdk_dir`, `ilspycmd`,
-`index_dir`, `projects_root`; response size `token_budget`, `function_budget`,
+`idr_kb_dir`, `delphi_sigdb_dir`, `warp_dir`, `index_dir`, `projects_root`; response size `token_budget`, `function_budget`,
 `max_budget`, `detail`; decompiler `decompile_timeout_s`, `decompile_timeout_max_s`, `bulk_decompile`,
 `bulk_decompile_timeout_s`, `decompile_cpu_min`, `decompile_cpu_max`, `session_wait_s`;
-analysis `analysis_timeout_min`, `analysis_s_per_code_mb`, `jvm_max_memory`;
+analysis `analysis_timeout_min`, `decompiler_parameter_id`, `analysis_s_per_code_mb`, `analysis_overhead_s`, `jvm_max_memory`;
 `mermaid`, `mirror_notes_to_ghidra`; tools `allow_writes`, `require_spec_review`, `disabled_sets`,
 `disabled_tools`.
 
@@ -189,10 +205,12 @@ Rules:
   `patch_bytes`.
 - `allow_writes: false` removes `annotate` tools even if the set is shown.
   Writes are never silently refused at call time.
-- The role is code-enforced, not configured. `airlock serve --profile
-  dirty|clean` (default `dirty`) picks the role of the tool list. A clean role
-  only ever has catalog tools flagged `clean_safe`, never has write tools, and
-  `disabled_*` can only remove more (§9).
+- The role is code-enforced, not configured. Without `--profile` the server
+  lists the tools of the dirty role, and the session chooses its role at
+  `project_open`. With `airlock serve --profile dirty|clean` the role is
+  locked: a `project_open` for the other role returns `error wrong_role`, and
+  `--profile clean` lists only catalog tools flagged `clean_safe`. A clean role
+  never has write tools, and `disabled_*` can only remove more (§9).
 - Tools flagged `always_on` in the catalog cannot be disabled. The loader
   ignores such an entry (directly or through its set) and warns
   `config: <tool> is always on and cannot be disabled (ignored)`; `airlock
@@ -203,7 +221,8 @@ Rules:
 - Unknown keys are reported, not fatal: `unknown key 'token_budjet' (ignored);
   did you mean 'token_budget'?` A wrong type or range is an error that names
   the key and the allowed values.
-- A project overlay can change single keys, for example `disabled_sets`.
+- A project overlay can change single keys, for example `disabled_sets`
+  (planned: the server does not load an overlay yet, see "Locations").
 
 ### Versions and upgrade
 
@@ -254,8 +273,10 @@ starts unbound; `project_open(name, role)` (or a successful `project_create`)
 binds the process to one project and one role for the rest of its life, and
 any later call returns `error role_locked: ...`. A restart starts a new
 unbound session, so clean work must begin in a new conversation. `airlock
-serve` is registered once per MCP client, with no flags; `--profile` stays as
-an optional restriction for scripted use (a mismatching role returns
+serve` can be registered once per MCP client with no flags (the role is chosen
+at `project_open`). `--profile dirty|clean` is the other way: it locks the role
+of the server, for scripted use or for a client entry that must do only one kind
+of work (a mismatching role returns
 `error wrong_role: this server was started with --profile X`).
 
 ---
@@ -272,10 +293,13 @@ plugins and data files), not a single file. Each project is one folder under
 <projects_root>\<name>\
   airlock-project.jsonc    # marker + manifest: name, source folder, scan
                            #   result, selected option, file list with groups,
-                           #   per-project settings overlay
+                           #   per-project settings overlay (stored, not loaded by the server)
   dirty\                   # analysis side (session opened with project_open(name, "dirty"))
     PROJECT.md             # project map, regenerated by airlock (see "Project map")
     work\                  # the dirty agent's own notes, scratch files, probes
+                           #   (airlock does not create it; the file-format tools read it
+                           #   as a second root when it exists)
+    diagrams\              # graph files written by `graph_export` (created on first use)
     airlock_ghidra\        # ONE Ghidra project holding every analysed binary
                            #   (Ghidra rejects path elements starting with '.' [verified])
     .airlock\              # airlock-internal; agents use tools, never open these files
@@ -452,7 +476,7 @@ module (the one the clusters use) answers graph questions:
   For the user to view; agents use the text tools. Written to
   `dirty\diagrams\<name>.<ext>` and the path returned; the response itself
   holds no graph text unless `inline=true`.
-- Config `defaults.mermaid` (default `false`): when `true`, airlock also
+- Config `mermaid` (default `false`): when `true`, airlock also
   writes Mermaid charts after each map update to `dirty\diagrams\`:
   `binaries.md` (who imports whom), `subsystems.md` (clusters and their
   links), `feature-<key>.md` (entry points and their clusters). They are
@@ -477,8 +501,9 @@ names.
   comments. Renames and retypes go there because only there do they improve
   the decompilation of other functions.
 - **index.sqlite = derived cache plus agent memory.** Everything in it can be
-  rebuilt from the Ghidra project except notes and specs, which are backed up
-  by `airlock export-spec` and (optionally) mirrored as Ghidra plate comments.
+  rebuilt from the Ghidra project except notes and specs. Specs are backed up
+  by `spec_export` (§9). Notes are mirrored as Ghidra plate comments when
+  `mirror_notes_to_ghidra` is on (default on).
 
 ### Identity and analysis profile
 
@@ -490,194 +515,34 @@ names.
   collector version. Every cached row stores the profile it was produced
   under. A mismatch means the row is stale and is recomputed on demand.
 
-### SQLite schema (v1)
+### SQLite schema
 
-WAL mode. Foreign keys on. Addresses stored as integers (offset) plus an
-address-space name, so 64-bit addresses and `EXTERNAL:` space work.
+The file is `index/schema.sql`. It holds the full current schema, and `meta`
+holds `schema_version` (`SCHEMA_VERSION` in `index/store.py`, now 16).
+`store.py` creates the file from `schema.sql` when it is new and runs the
+steps of `index/migrations/__init__.py` one by one when it is older. WAL mode. Foreign keys on.
+Addresses are stored as integers (offset) plus an address-space name, so 64-bit
+addresses and `EXTERNAL:` space work. `schema.sql` is the one place with the
+columns; this section lists the tables and what they hold.
 
-```sql
-CREATE TABLE binary (
-  id            INTEGER PRIMARY KEY,
-  sha256        TEXT NOT NULL UNIQUE,
-  name          TEXT NOT NULL,
-  original_path TEXT,
-  format        TEXT,          -- pe32 | pe64 | dotnet | ole | other
-  arch          TEXT,          -- x86 | x86_64 | ...
-  pointer_size  INTEGER,
-  image_base    INTEGER,
-  toolchain     TEXT,          -- msvc | delphi | fpc | qt | dotnet | unknown (detected)
-  toolchain_ver TEXT,
-  analysis_profile TEXT,
-  imported_at   TEXT,
-  analysed_at   TEXT
-);
+| Group | Tables | Kind |
+|---|---|---|
+| Binaries and code | `binary` (sha256 is the identity), `function`, `decomp` (decompiled C per function and analysis profile), `ast_node`, `edge` (calls and references), `string`, `import`, `export`, `fts` (FTS5 over names and strings) | derived |
+| Cross-binary | `xedge` (import slot to the function entry in another binary of the project), `string_link` (strings tied to functions through data tables) | derived |
+| Features | `feature`, `feature_entry` (source `auto` is rebuilt, source `agent` from `feature_define` is kept) | derived and agent data |
+| Agent data | `note` (keyed by address, not by function id), `spec`, `spec_provenance`, `audit` | kept, never rebuilt |
+| PE resources | `res_dialog`, `res_control`, `res_menu_item`, `res_string` | derived |
+| C++ and MFC | `rtti_class`, `vtable_slot`, `msgmap_entry`, `mfc_class`, `mfc_map_entry` | derived |
+| .NET | `dn_type`, `dn_method`, `dn_pinvoke`, `dn_rel`, `dn_override`, `dn_field`, `dn_layout`, `dn_prop`, `dn_event`, `dn_native` | derived |
+| Delphi and FPC | `dl_class`, `dl_method`, `dl_field`, `dl_form`, `dl_component`, `dl_event` | derived |
+| Qt | `qt_class`, `qt_method`, `qt_prop`, `qt_enum`, `qt_connect` | derived |
+| Control | `meta` (`schema_version` and the per-binary version keys `resources_version:<id>`, `cpp_version:<id>`, `dotnet_version:<id>`, `qt_version:<id>`, ...) | control |
 
-CREATE TABLE function (
-  id            INTEGER PRIMARY KEY,
-  binary_id     INTEGER NOT NULL REFERENCES binary(id),
-  space         TEXT NOT NULL DEFAULT 'ram',
-  entry         INTEGER NOT NULL,
-  name          TEXT NOT NULL,
-  name_state    TEXT NOT NULL,  -- auto | library | recovered | user | agent
-  namespace     TEXT,
-  signature     TEXT,
-  calling_conv  TEXT,
-  size          INTEGER,
-  is_thunk      INTEGER NOT NULL DEFAULT 0,
-  is_external   INTEGER NOT NULL DEFAULT 0,
-  bytes_hash    TEXT,           -- sha256 of body bytes
-  masked_hash   TEXT,           -- operands masked, for similarity
-  version       INTEGER NOT NULL DEFAULT 0, -- bumped on any change affecting decompile
-  UNIQUE (binary_id, space, entry)
-);
-
-CREATE TABLE decomp (
-  function_id   INTEGER PRIMARY KEY REFERENCES function(id),
-  fn_version    INTEGER NOT NULL,
-  analysis_profile TEXT NOT NULL,
-  c_text        TEXT,
-  status        TEXT NOT NULL,  -- ok | timeout | error
-  error         TEXT,
-  produced_at   TEXT
-);
-
--- Compact AST: one row per statement/call/reference that tools need.
-CREATE TABLE ast_node (
-  id            INTEGER PRIMARY KEY,
-  function_id   INTEGER NOT NULL REFERENCES function(id),
-  kind          TEXT NOT NULL,  -- stmt | call | str_ref | const | global_ref | var
-  start_off     INTEGER NOT NULL, -- byte offset in decomp.c_text
-  end_off       INTEGER NOT NULL,
-  address       INTEGER,        -- instruction address the token came from
-  target        INTEGER,        -- callee / referenced address, if any
-  text          TEXT            -- short token text (name, literal)
-);
-CREATE INDEX ast_by_fn ON ast_node(function_id, kind);
-
-CREATE TABLE edge (
-  binary_id     INTEGER NOT NULL REFERENCES binary(id),
-  src_fn        INTEGER REFERENCES function(id),
-  src_addr      INTEGER NOT NULL,
-  dst_fn        INTEGER REFERENCES function(id),
-  dst_addr      INTEGER NOT NULL,
-  kind          TEXT NOT NULL   -- call | call_ind | jump | read | write | data
-);
-CREATE INDEX edge_dst ON edge(binary_id, dst_addr, kind);
-CREATE INDEX edge_src ON edge(binary_id, src_addr, kind);
-
--- schema v6: strings tied to functions through data tables. Derived by the link phase from `edge`
--- (no worker data): data slots outside functions that point at a string and at a function entry,
--- within +-2 pointer slots, in a run of >= 3 records with one stride (or two parallel arrays).
--- Rebuilt by link_edges / relink (LINK_VERSION 5); old projects get it on open without re-analysis.
-CREATE TABLE string_link (
-  binary_id     INTEGER NOT NULL REFERENCES binary(id),
-  string_addr   INTEGER NOT NULL,
-  fn_entry      INTEGER NOT NULL,
-  table_addr    INTEGER NOT NULL,   -- first slot of the table
-  slot_addr     INTEGER NOT NULL,   -- the string pointer slot
-  evidence      TEXT NOT NULL DEFAULT ''   -- 'record stride 0x8 2/4' | 'parallel arrays 2/4'
-);
-
-CREATE TABLE string (
-  id            INTEGER PRIMARY KEY,
-  binary_id     INTEGER NOT NULL REFERENCES binary(id),
-  address       INTEGER NOT NULL,
-  encoding      TEXT NOT NULL,  -- ascii | utf16le | delphi_ansi | delphi_unicode
-  value         TEXT NOT NULL
-);
-
-CREATE TABLE import (
-  binary_id     INTEGER NOT NULL REFERENCES binary(id),
-  dll           TEXT,
-  name          TEXT,
-  ordinal       INTEGER,
-  address       INTEGER          -- IAT slot / thunk
-);
-
--- Classes recovered from RTTI / VMTs / metaobjects / .NET metadata.
-CREATE TABLE class (
-  id            INTEGER PRIMARY KEY,
-  binary_id     INTEGER NOT NULL REFERENCES binary(id),
-  name          TEXT NOT NULL,
-  source        TEXT NOT NULL,  -- msvc_rtti | delphi_vmt | qt_meta | dotnet
-  vtable        INTEGER,
-  parent_id     INTEGER REFERENCES class(id),
-  size          INTEGER
-);
-CREATE TABLE class_method (
-  class_id      INTEGER NOT NULL REFERENCES class(id),
-  slot          INTEGER,
-  name          TEXT,
-  function_id   INTEGER REFERENCES function(id),
-  kind          TEXT            -- virtual | published | message | signal | slot | handler
-);
-
--- UI resources: dialogs, menus, DFM forms, string tables.
-CREATE TABLE ui_element (
-  id            INTEGER PRIMARY KEY,
-  binary_id     INTEGER NOT NULL REFERENCES binary(id),
-  source        TEXT NOT NULL,  -- dialog | menu | dfm | stringtable
-  container     TEXT,           -- dialog id / form name
-  ctrl_id       TEXT,           -- numeric id or component name
-  ctrl_class    TEXT,
-  caption       TEXT,
-  handler_fn    INTEGER REFERENCES function(id), -- via message map / DFM event
-  event         TEXT
-);
-
--- Full-text search over names, strings, decompiled text, notes.
-CREATE VIRTUAL TABLE fts USING fts5(
-  kind, ref_id UNINDEXED, binary_id UNINDEXED, text,
-  tokenize = 'unicode61 remove_diacritics 2'
-);
-
--- Agent knowledge (dirty side).
-CREATE TABLE note (
-  id            INTEGER PRIMARY KEY,
-  binary_id     INTEGER NOT NULL REFERENCES binary(id),
-  space         TEXT NOT NULL DEFAULT 'ram',
-  entry         INTEGER NOT NULL,  -- function entry; NOT function.id: function rows are recreated by
-                                   -- every re-extraction, notes must survive it (class notes: M2)
-  summary       TEXT NOT NULL,
-  tags          TEXT NOT NULL DEFAULT '',  -- comma separated
-  confidence    TEXT,           -- low | medium | high
-  author        TEXT,           -- session/agent label
-  created_at    TEXT
-);
-
--- Clean-room specifications (§9).
-CREATE TABLE spec (
-  id            INTEGER PRIMARY KEY,
-  topic         TEXT NOT NULL,  -- e.g. "file-format/document/record-header"
-  title         TEXT NOT NULL,
-  body          TEXT NOT NULL,  -- prose + data layouts, no code
-  status        TEXT NOT NULL,  -- draft | reviewed | final
-  version       INTEGER NOT NULL DEFAULT 1,
-  author        TEXT,
-  created_at    TEXT,
-  updated_at    TEXT,
-  UNIQUE (topic, version)
-);
--- Dirty-only: what each spec entry was derived from.
-CREATE TABLE spec_provenance (
-  spec_id       INTEGER NOT NULL REFERENCES spec(id),
-  binary_id     INTEGER REFERENCES binary(id),
-  function_id   INTEGER REFERENCES function(id),
-  address       INTEGER,
-  method        TEXT            -- decompile | file_diff | resources | observation
-);
-CREATE TABLE audit (
-  id            INTEGER PRIMARY KEY,
-  at            TEXT NOT NULL,
-  profile       TEXT NOT NULL,
-  tool          TEXT NOT NULL,
-  args_digest   TEXT,
-  result_kind   TEXT,
-  detail        TEXT            -- e.g. "topic v3 final" (added in schema v7)
-);
-
-CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);  -- schema_version, etc.
-```
+A derived table is rebuilt when its version key in `meta` is older than the
+code (the `reindex` tool, §6, rebuilds on request). The tables of agent data (`note`, `spec`,
+`spec_provenance`, `audit`) and the agent features are never rebuilt; the
+backup of notes and specs is `spec_export` (§9) and, for notes, the optional
+Ghidra comment mirror.
 
 ---
 
@@ -688,9 +553,10 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);  -- schema_version, etc.
 The first request to reverse engineer a program, made from any folder that is
 not a project folder, goes through `project_create`:
 
-1. **Name.** The server asks the user for the project name (MCP elicitation
-   if the client supports it **[verify]** per client; else the tool returns
-   `error need_name` and the agent asks the user). The name is slugged.
+1. **Name.** The tool returns `error need_name` when it gets no name, and the
+   agent asks the user. The name is slugged. Planned, not built: the server
+   asks the user itself through MCP elicitation if the client supports it
+   **[verify]** per client (`project_create` has a TODO for it).
 2. **Light scan** (`program_scan`, server side, `pefile` only, no JVM;
    seconds even for 100+ files). For every file under the given folder (or
    the folder of a given executable):
@@ -894,10 +760,14 @@ text and gets a trailing `// partial decompile` line. Tools that need C (`retype
 excerpt, `dataflow`) still answer `error decompile_timeout`.
 
 The Ghidra project cannot be open in the GUI and the worker at the same time.
-`airlock close <project>` releases it; the next tool call reopens it. Changes
-made in the GUI are picked up by comparing the project file's last-modified
-time (`DomainFile.getLastModifiedTime()`) with the one stored at close, and
-marking all decompiles stale if it changed. `Program.getModificationNumber`
+There is no `airlock close` command. The worker holds the project until the
+server ends, or until the worker opens another project (project switch, §2).
+If the GUI holds the project, the open fails with `error project_locked`.
+Planned, not built: detect changes made in the GUI by comparing the project
+file's last-modified time (`DomainFile.getLastModifiedTime()`) with the one
+stored at close, and mark all decompiles stale if it changed. The worker
+already returns that time as `project_file_modified` in the decompile
+`version_inputs`, but the server does not compare it. `Program.getModificationNumber`
 is a per-session counter (142498 after an analysis run, 3 on reopening the
 same saved file), so it cannot be compared across sessions **[verified]**.
 
@@ -909,8 +779,8 @@ All tools take `binary` (name or sha256 prefix) where relevant; it may be
 omitted when the project has one binary. With several ready binaries,
 `search` and `strings` cover all of them (§7.4) and `function`, `xrefs` and
 `callgraph` look the target up in all of them (§7.3 rule 6). Default budget is
-`defaults.token_budget` (2000) unless stated; `function` uses
-`defaults.function_budget` (10000).
+`token_budget` (2000) unless stated; `function` uses
+`function_budget` (10000).
 
 ### core
 
@@ -919,9 +789,9 @@ omitted when the project has one binary. With several ready binaries,
 | `open_binary` | `project`, `path` | binary id, format, toolchain, status (`queued`/`analysing`/`finishing`/`ready`) |
 | `list_binaries` | `project?` | one line per binary: id, name, format, arch, toolchain, sha256 prefix, status, then `group=` and `code=` (from the manifest, when known), `fns=` and `links=out/in` (cross-binary edges) |
 | `outline` | `binary` | sections, entry points, import DLLs with counts, `exports N`, `imports from project binaries: x.dll 12, …`, function counts by `name_state`, classes count, toolchain. ~300 tokens |
-| `search` | `query`, `kind?` (`function`/`string`/`import`/`const`/`class`/`note`/`any`), `limit=20` | ranked hits, one line each: kind, name, address, short context; ranking and dedup in §7.4 |
+| `search` | `query`, `kind?` (`function`/`string`/`import`/`const`/`class`/`note`/`any`), `limit=20` (at most 200) | ranked hits, one line each: kind, name, address, short context; ranking and dedup in §7.4 |
 | `function` | `target`, `view=c` (`c`/`asm`/`both`/`signature`), `lines?` | decompiled C (or asm) with address annotations on calls; truncated to budget with a cursor. A code address with no Ghidra function: the function is created when the session may write (dirty role, `allow_writes`), else the disassembly from that address to the first RET / unconditional JMP (at most 200 instructions) after one `// no function at 0x..` line |
-| `xrefs` | `target`, `direction=to` (`to`/`from`), `kind?` (`call`/`jump`/`code`/`read`/`write`/`data`/`import`/`dynamic`/`fnptr`/`table`; `code` = call + jump kinds), `limit=50` | one line per reference: from-function, address, kind |
+| `xrefs` | `target`, `direction=to` (`to`/`from`), `kind?` (`call`/`jump`/`code`/`read`/`write`/`data`/`import`/`dynamic`/`fnptr`/`table`; `code` = call + jump kinds), `limit=50` (at most 1000) | one line per reference: from-function, address, kind |
 | `callgraph` | `target`, `direction=callees`, `depth=2` | indented tree, names + addresses; cycles marked |
 | `strings` | `pattern?`, `regex=false`, `with_refs=true`, `limit=30`, `binary?` | string, address, referencing functions; no pattern: every defined string in pages (`strings: N` head line, cursor) |
 
@@ -931,7 +801,7 @@ omitted when the project has one binary. With several ready binaries,
 |---|---|---|
 | `type_inspect` | `name` or `address` | struct/union/enum layout: offset, size, type, name |
 | `type_search` | `query`, `limit=20` | matching data type paths |
-| | | **[verified]** worker ops read the program's DataTypeManager (types of the program and those copied from applied archives); `type_search` takes a substring or `*`/`?` glob over name or path and lists path, kind, size with the real total; `type_inspect` takes a name, a `/path` or an address (the data defined there); struct/union members are listed as offset, size, type, name, comment; a name matching several types lists the paths (`ambiguous`), an unknown name lists up to 5 near names. Enum, typedef and function-definition paths: **[verify]** in Ghidra. |
+| | | **[verified]** worker ops read the program's DataTypeManager (types of the program and those copied from applied archives); `type_search` takes a substring or `*`/`?` glob over name or path and lists path, kind, size with the real total; `type_inspect` takes a name, a `/path` or an address (the data defined there); struct/union members are listed as offset, size, type, name, comment; a name matching several types lists the paths (`ambiguous`), an unknown name lists up to 5 near names. Enum, typedef and function-definition paths: **[verified]** in Ghidra (WinMTR64: enum with values, typedef to a builtin, funcdef signature). |
 
 ### annotate (requires `allow_writes`)
 
@@ -991,7 +861,7 @@ Details settled in M3:
 | Tool | Parameters | Returns |
 |---|---|---|
 | `rtti_classes` | `query?`, `limit=50` | classes from MSVC RTTI: name, vtable, slot count, direct base classes |
-| `vtable` | `target` (class name or address; C++ RTTI, Delphi, FPC; also an interface table or IMT address and the header words before a Delphi VMT) | slots: index, address, function name, origin; Delphi / FPC classes end with their interfaces (`interface IGreeter {GUID} imt .. slots N`, one line per slot; a slot that dispatches through the VMT reads `-> vslot N (virtual: A.M; B.M)`; ancestors' interfaces follow with `inherited from X`; in a table of 64+ slots, runs of 4+ inherited slots are one `[a-b] inherited from X, N slots` line) and the dynamic methods (`dynamic [-1] 0x.. name`) |
+| `vtable` | `target` (class name or address; C++ RTTI, Delphi, FPC; also an interface table or IMT address and the header words before a Delphi VMT) | slots: index, address, function name; Delphi / FPC slots also carry an origin text (C++ slots have none); Delphi / FPC classes end with their interfaces (`interface IGreeter {GUID} imt .. slots N`, one line per slot; a slot that dispatches through the VMT reads `-> vslot N (virtual: A.M; B.M)`; ancestors' interfaces follow with `inherited from X`; in a table of 64+ slots, runs of 4+ inherited slots are one `[a-b] inherited from X, N slots` line) and the dynamic methods (`dynamic [-1] 0x.. name`) |
 | `mfc_message_maps` | `target?` (class) | no class: the classes that have a message map (with the class's dialog) and the dispatch / interface / event sink maps; a class: message, control id, handler function per entry (`as OnCommand_57600_Open` when the function has no name of its own), `// menu "File > Open..."` or `// dialog 101 button "OK"` for the id (a class without a map of its own shows the nearest base class that has one), then its automation maps: `method Name(long, LPCSTR) -> void dispid 2 -> 0x... fn`, `property Name BSTR dispid 5 get 0x... set 0x...`, `stock BackColor dispid -501 long`, `interface IDispatch offset 0x10`, `event dispid 7 ctrl 1000 -> 0x...` |
 | `qt_metaobjects` | `class_?`, `limit=50`, `connections=false`, `binary?` | no class: one line per Qt class (parent, signal/slot/property counts, methods mapped); a class: signals, slots, invokable methods and constructors with index, parameter types and names, flags and the function behind each; properties (notify signal), enums, `Q_CLASSINFO`, connections that name its signals or slots. `connections=true`: all string connects and `connectImpl` call sites. Done in M8 |
 
@@ -1433,8 +1303,15 @@ Implemented in `server/fileformat.py` (logic) and `server/tools/fileformat.py` (
 | `project_info` | | config in effect, enabled sets, profile, paths |
 | `frontier` | `limit=20` | unnamed functions ranked by call-graph centrality and how interesting their strings/imports/UI links are: "what to reverse next" |
 
-Total in the catalog: 58 tools. The default dirty tool list has 52 (without
-`delphi`, `dotnet` and `patch_bytes`); the clean role has the 6 `clean_safe` tools.
+Total in the catalog: 60 tools, all implemented. The default dirty tool list has 53 (without
+`delphi`, `dotnet` and `patch_bytes`); the clean role has the 6 `clean_safe` tools
+(`spec_read`, `spec_list`, `spec_export`, `projects`, `project_open`, `project_info`).
+
+Before a project is open (role `unbound`) only `projects`, `project_open`,
+`project_create`, `program_scan` and `project_info` work (`server/roles.py`
+`UNBOUND_TOOLS`). Every other tool, `index_status` included, returns
+`error unbound` until a bind. The catalog flag `always_on` means only that
+`disabled_tools` cannot remove the tool.
 
 ---
 
@@ -1448,8 +1325,8 @@ Total in the catalog: 58 tools. The default dirty tool list has 52 (without
 - `detail=full`: wider context (e.g. asm next to C, more callers).
 - `detail=evidence`: adds how the fact was obtained (analyzer, profile,
   limitations). Never default.
-- Default budgets: `defaults.token_budget` (2000) for every tool except
-  `function`, which uses `defaults.function_budget` (10000). Measured on a
+- Default budgets: `token_budget` (2000) for every tool except
+  `function`, which uses `function_budget` (10000). Measured on a
   32-bit MSVC application (sample of decompiled functions): the median
   function is about 70 tokens and about 1% exceed 2000, but the largest
   (parsers, dispatch switches, loaders) reach 8000–30000, and those are the
@@ -1468,9 +1345,13 @@ Total in the catalog: 58 tools. The default dirty tool list has 52 (without
 
 Truncated output ends with one line:
 `… 412 more lines. cursor=c_7f3a` and the agent calls the same tool with
-`cursor`. Cursors live in memory for the session and in the index for
-`function` text (offsets into `decomp.c_text`), so they survive a worker
-restart.
+`cursor`. Cursors live in memory of the server process only (a bounded LRU
+store of 256 cursors; the oldest is dropped first). They are not written to the
+index and do not survive a server restart. A `function` cursor holds an offset
+into `decomp.c_text`; it survives a worker restart, because the server process stays. A
+cursor that is unknown, expired or from another tool returns `error bad_cursor`.
+A `function` cursor whose function changed since it was issued returns
+`error stale_cursor`. Without a cursor the call starts again at page 1.
 
 ### 7.3 Selectors
 
@@ -1717,7 +1598,9 @@ parameter names). No `outputSchema` is advertised.
 
 - Transport: worker stdin/stdout, UTF-8, one JSON object per line. Worker
   stderr goes to `logs\worker.log`.
-- Request: `{"id": 17, "op": "decompile", "args": {...}, "deadline_s": 60}`
+- Request: `{"id": 17, "op": "decompile", "args": {...}}`. The time limit of a
+  request is kept by the server (`WorkerClient.request(timeout=...)`, 60 s by default; each
+  caller passes its own). It is not sent to the worker
 - Response: `{"id": 17, "ok": true, "data": {...}}` or
   `{"id": 17, "ok": false, "error": {"code": "...", "message": "..."}}`
 - Progress (unsolicited): `{"event": "progress", "job": "analysis", "pct": 62}`
@@ -1736,11 +1619,17 @@ parameter names). No `outputSchema` is advertised.
   answers like `decompile` per entry.
 - Ops are internal (`import`, `analyze`, `list_functions`, `decompile`,
   `xrefs`, `rename`, ...), not one-to-one with MCP tools.
-- Cancellation: `{"op": "cancel", "id": 17}`; decompiles honour it through the
-  task monitor.
-- Health: the server pings every 30 s while a request is outstanding; no reply
-  for 120 s → worker is killed and restarted, the request returns
-  `worker_restarted`.
+- Cancellation: ops, not a generic message: `cancel_analysis(program)` and
+  `cancel_bulk(program)`. In-flight decompiles of a bulk pass end through the
+  task monitor. A foreground request has no cancel; it ends at its time limit.
+- Health: there is no ping. When a request has no answer within its time limit,
+  the server kills the worker and the request returns `error timeout: '<op>'
+  did not answer within N s; worker was restarted`. The next request starts a
+  new worker. When the worker process ends, pending requests return
+  `worker_exited`; at a server shutdown they return `worker_stopped`.
+- Worker error codes of the protocol itself: `unknown_op` (no such op),
+  `bad_request` (the line is not a JSON object) and `internal` (an uncaught
+  exception in an op; the traceback goes to `worker.log`).
 - Writes are serialized: one write op at a time, each inside a Ghidra
   transaction, committed before the response.
 
@@ -1751,8 +1640,9 @@ parameter names). No `outputSchema` is advertised.
 ### Roles
 
 - **Dirty session:** reads code, decompiles, writes notes and specifications.
-- **Clean session:** sees only `spec_read`, `spec_list`, `spec_export`. Never
-  sees code, addresses, bytes or notes.
+- **Clean session:** has `spec_read`, `spec_list`, `spec_export` and the
+  redacted `projects`, `project_open`, `project_info`. Never sees code,
+  addresses, bytes or notes.
 - **Unbound session:** the state of every new session. Only `projects`,
   `project_open`, `project_create`, `program_scan` and `project_info` work;
   every other tool returns `error unbound: ...`.
@@ -1763,7 +1653,7 @@ Always-on tools (config cannot disable them; role gating still applies):
 |---|---|---|---|
 | `projects`, `project_open`, `project_info` | yes | yes | yes |
 | `project_create`, `program_scan` | yes | yes | no |
-| `index_status` | no | yes | no |
+| `index_status` | no (`error unbound`) | yes | no (`error wrong_role`) |
 | `spec_read`, `spec_list` | no | yes | yes |
 
 `spec_export` is clean-safe but can be disabled. Config can never add tools to
@@ -1808,7 +1698,7 @@ The folders still matter to the clients. `project_create` writes deny rules into
 |---|---|---|
 | Claude Code | `.claude\settings.json`: `permissions.deny` with `Read`/`Edit` of `//<abs>/dirty/**`, the manifest `airlock-project.jsonc`, the data folder (logs), the original program folder and `config.jsonc` (`//` = absolute from filesystem root, forward slashes; Windows drive form **[verify]**) | no: `cat`/`type` on the path still work; rules cover Read/Grep/Glob and @-mentions |
 | OpenCode | `opencode.json`: `permission.external_directory {"*": "deny"}` (blocks paths outside the launch folder, bash included) **[verify]** | yes, for paths outside the launch folder **[verify]** |
-| Codex | `.codex\config.toml`: permission profile `airlock-clean` denying `<abs>/dirty/**`; exact TOML nesting **[verify]** | per profile **[verify]** |
+| Codex | `.codex\config.toml`: permission profile `airlock-clean` denying `<abs>/dirty/**`. The file is written, but only if it is missing; exact TOML nesting **[verify]** | per profile **[verify]** |
 
 Existing user files in `clean\` are never overwritten: the JSON files are
 merged (the user's entries win), the Codex TOML is skipped when present. After the merge each
@@ -1819,7 +1709,10 @@ text into `clean\` past the spec filter. Relative `..\dirty` rules are
 not used because their resolution is unconfirmed in all three clients.
 
 - One registration of `airlock serve` per client, with no flags; the server
-  loads automatically and the user just states the task.
+  loads automatically and the user just states the task. The role is then
+  chosen at `project_open`. The other way is a registration with
+  `--profile dirty` or `--profile clean`: the role of the server is locked, and
+  a `project_open` for the other role returns `error wrong_role`.
 - The server never guesses a role: an unbound session cannot reach any
   analysis or spec tool.
 - The tool list is the same in every role (clients do not refresh tool lists
@@ -1844,8 +1737,10 @@ prefix that are no longer final are withdrawn (file and entry removed).
 
 ### Enforcement
 
-- The clean profile refuses to start if its sets include any tool outside
-  `spec_read`/`spec_list`/`spec_export`.
+- The config loader gives the clean profile only the catalog tools flagged
+  `clean_safe`; any other tool is left out, whatever `disabled_*` says. In a
+  session without `--profile`, the call gate (`server/roles.py`) returns
+  `error wrong_role` for every tool that is not `clean_safe`.
 - `spec_read` returns only `spec.body`, `title`, `status`, `version`. It never
   returns `spec_provenance`.
 - `spec_write` rejects a body that looks like code or carries addresses:
@@ -1911,8 +1806,10 @@ prefix that are no longer final are withdrawn (file and entry removed).
 
 `spec_export` writes `specs\<topic>.md` plus `audit-summary.md` (counts per
 tool and profile, date range). The clean side implements from the exported
-document. `export-spec --with-provenance` is a dirty-only CLI command for the
-legal file, never exposed as a tool.
+document. Planned, not built: a dirty-only CLI command that exports the specs
+with their provenance as a legal file (never exposed as a tool). No such
+command exists in `cli.py`; the commands are `serve`, `init`, `config`,
+`doctor`, `spec-approve` and `delphi-sigs`.
 
 ### Legal basis (informational, not legal advice)
 
@@ -1931,13 +1828,16 @@ formats is the primary use case of this project.
   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and assigns the worker to it at spawn
   (ctypes, no pywin32). When the server dies for any reason, the worker and
   its JVM die too.
-- **Project locks.** No airlock-side lock removal is needed **[verified]**.
+- **Project locks.** The lock is per Ghidra project, not machine-wide: each
+  airlock project has its own `airlock_ghidra` folder, and the worker has one
+  of them open at a time (§2). No airlock-side lock removal is needed **[verified]**.
   On a local disk Ghidra locks the project with `ChannelLocker`, an OS
   file-channel lock on the lock file. When the holding process dies, the OS
   releases the channel lock, and the next open finds the file unlocked and
   takes it over. If a live Ghidra GUI holds the project, the open fails;
-  airlock reports the holder from `getExistingLockFileInformation()` and tells
-  the user to close the GUI.
+  airlock returns `error project_locked` with the Java exception text and
+  tells the user to close the project in the GUI. (Reading the holder from
+  `getExistingLockFileInformation()` is planned, not built.)
 - **Private artifact copy.** Imported binaries are copied first (§4), so an
   installed program that is running, updating or on a share does not matter.
 - **JDK discovery** **[verified]**. With `jdk_dir` set, the worker assigns it
@@ -2633,8 +2533,21 @@ candidates, token over IJW thunk, `xrefs` callers of `mcall`/`pinvoke` slots **[
   back and writes an edge `native` from the token function. `function`/`decompile`/`asm` on the token forward to the
   native function (`// native body of <Module>::PhLoadMappedImage at 0x180001220`). ClrPhlib.dll (Dependencies 1.11.1):
   34 native methods, 34 edges; `PhLoadMappedImage` (RVA 0x1220) decompiles through the token.
-  Not done **[verify]**: sequential-layout offsets and sizes (only explicit layouts print offsets), enum names for
-  integer arguments inside IL listings (the enum lookup above is a separate query). `xrefs` accepts `Type::Field`
+  N4 (2026-11-27) **[verified]** on an open-source WinForms program and the .NET Framework assemblies:
+  - Metadata parse: `dotnet_fast.py` reads each table with one `struct.iter_unpack` and resolves a column on first
+    access (dnfile schema and flag classes); `dotnet._open` falls back to dnfile when it raises (`#-` streams,
+    Ptr/Enc tables). 3-4x faster; the parsed result is byte-identical on 277 files.
+  - Sequential layout (`dotnet_layout.py`, `DOTNET_VERSION` 8): field offsets and size from min(natural, pack)
+    alignment, default pack 8, ClassLayout size when larger; primitives, enums, `IntPtr`, pointers, same-assembly
+    value types and a few corlib structs. Nothing is shown for reference-type fields, generics, a base other than
+    Object, unknown nested structs, pointers when the pointer size is unknown (PE32 AnyCPU), or 8-byte fields at
+    default pack on a non-64-bit target. `dotnet_types kind=field` prints `sequential size=N` and `+0x..` offsets.
+  - Enum notes in the IL listing (`dotnet_enum.py`): a straight-line stack model (reset at branch targets, jumps,
+    returns, throws) adds `// Enum.Member` where an integer constant meets an enum-typed call or `newobj`
+    parameter, compare/`and`/`or`/`xor` operand, store target or return. Members come from the assembly's Constant
+    rows or the local framework reference assemblies (so framework names depend on the machine). Values that are not
+    one member get no note; flag combinations are not named.
+  `xrefs` accepts `Type::Field`
   (one match -> the field token, several -> `error ambiguous` with candidates).
 
 ## 12. Milestones

@@ -42,9 +42,9 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 |---|---|---|
 | `not_analysed` | The binary is queued, in analysis, or failed. The message shows the state. | Wait and call `index_status`. If it failed, read `worker.log`. |
 | `ambiguous_binary` | The project has several binaries and the call named none, or the name matches several. | Name the binary with `binary=`. |
-| `busy` | The worker is busy with another job. | Wait. Call `index_status`. |
+| `busy` | The one worker is busy. Either it analyses a project that is not the one you use (a session read waits `session_wait_s`, 120 s by default, before this error), or an analysis or a project switch is running. | Wait. Call `index_status`. |
 | `no_program` | The binary is not in the Ghidra project, or the project switched. | Call `reindex` (it opens the project again) or `program_add`. |
-| `wrong_project` | The worker works on another project. | Retry when the other work is done. |
+| `wrong_project` | The one worker has another project open: a request for a project was refused because the open project was switched under it. | Retry when the other project's work is done. |
 | `project_locked` | Another process holds the Ghidra project. | Close the project in the Ghidra GUI. |
 
 ## Targets and arguments
@@ -84,8 +84,8 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 
 | Code | Cause | Fix |
 |---|---|---|
-| `decompile_failed` | Ghidra or ilspycmd could not decompile the function. | Use `view=asm`. See `worker.log`. |
-| `decompile_timeout` | The decompiler ran past the time limit. | Retry with `retry=true`. Raise `decompile_timeout_s` or `decompile_timeout_max_s` in config. |
+| `decompile_failed` | Ghidra or ilspycmd could not decompile the function. `function` does not return this code: it shows a note and a block listing from the disassembly instead. Tools that need C text (for example `retype`, `trace_values`) and `dotnet_decompile` return it. | Use `view=asm`. See `worker.log`. |
+| `decompile_timeout` | The decompiler ran past the time limit. `function` does not return this code (block listing instead, `retry=true` decompiles again). Tools that need C text return it. | Retry with `retry=true` where the tool has it. Raise `decompile_timeout_s` or `decompile_timeout_max_s` in config. |
 | `decompiler_failed` | The decompiler could not open the program. | Call `reindex`. See `worker.log`. |
 | `cancelled` | The job was cancelled. | Start the call again. |
 
@@ -132,8 +132,12 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 | `ghidra_error` | Ghidra raised an exception. | See `worker.log`. |
 | `version_mismatch` | The project came from another Ghidra version. | Create the project again. |
 | `out_of_memory` | The JVM has too little memory. | Raise `jvm_max_memory` in config and restart. |
-| `timeout` | The worker did not answer in time. The server restarted it. | Retry the call. |
-| `worker_exited` | The worker process stopped. | Retry the call. See `worker.log`. |
+| `timeout` | The worker did not answer a request in its time limit. The server killed the worker; the next request starts a new one. | Retry the call. |
+| `worker_exited` | The worker process stopped (crash, kill or JVM failure). The next request starts a new worker. | Retry the call. See `worker.log`. |
+| `worker_stopped` | The server stopped the worker on purpose (shutdown), and a request was still open. | Start the call again in a running session. |
+| `unknown_op` | The worker has no operation with this name. It means an airlock version mismatch. | Update airlock, restart the client. |
+| `bad_request` | The worker got a line that is not a JSON object. | Restart the client. See `worker.log`. |
+| `internal` | An operation of the worker raised an uncaught exception. The message names it. | See `worker.log` for the traceback, then report it. |
 | `io_error` | Ghidra could not read or write a file. | Check the disk and the folder rights. |
 
 ## Messages of `airlock doctor`
@@ -142,7 +146,7 @@ Each line starts with `[OK   ]`, `[WARN ]`, `[FAIL ]` or `[FIXED]`.
 
 | Message | Fix |
 |---|---|
-| `python`: the version is not 3.9 to 3.13 | Use Python 3.13. |
+| `python`: the version is outside 3.10 to 3.13 (warning text: `airlock supports Python 3.10–3.13 only, use 3.13`) | Use Python 3.13. |
 | `config`: no config file | Run `airlock init --ghidra <folder>`. |
 | `config`: the file is old | Run `airlock doctor --fix`, or `airlock config upgrade`. |
 | `data dir` or `projects root` on a network drive | Use a local disk. Change `index_dir` or `projects_root`. |

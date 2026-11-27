@@ -31,7 +31,7 @@ Design: `docs/DESIGN.md` (source of truth). Current state and next steps:
 
 - Tool descriptions: one sentence. No output schemas (`structured_output=False`).
 - Responses are compact plain text, one item per line, not JSON. Default budget
-  `defaults.token_budget` (2000 tokens); cut and end with
+  `token_budget` (2000 tokens); cut and end with
   `… N more lines. cursor=<id>` when longer.
 - Errors are one line: `error <code>: <what happened>. <what to do next>.`
 - A tool does the next step itself and does not tell the agent what to do: it retries, widens
@@ -41,8 +41,9 @@ Design: `docs/DESIGN.md` (source of truth). Current state and next steps:
 
 ## Clean-room rules
 
-- A profile with `"role": "clean"` may only expose `spec_read`, `spec_list`,
-  `spec_export` (catalog flag `clean_safe`). The loader enforces this; keep it so.
+- A clean role (`--profile clean`, or a session bound clean) may only use tools with the
+  catalog flag `clean_safe`: `spec_read`, `spec_list`, `spec_export` and the redacted
+  `projects`, `project_open`, `project_info`. The loader and the call gate enforce this; keep it so.
 - Nothing reachable from a clean profile may return decompiled code, assembly,
   addresses, bytes, notes or `spec_provenance`.
 

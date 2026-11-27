@@ -5,7 +5,10 @@ The list of tools is in [TOOLS.md](TOOLS.md). Errors are in [TROUBLESHOOTING.md]
 
 ## Use airlock
 
-1. Register `airlock serve` with each MCP client once (see below).
+1. Register `airlock serve` with each MCP client once (see [INSTALL.md](INSTALL.md#register-with-an-mcp-client)).
+   With no flags, the session chooses its role at `project_open`. With `--profile dirty` or
+   `--profile clean`, the role of the server is locked, and `project_open` for the other
+   role returns `error wrong_role`.
 2. Each session starts unbound. Ask the agent to reverse engineer a folder. The
    agent runs `program_scan` (light scan, options A to D, time estimate), then
    `project_create`. Binaries are analysed in a queue and decompiled in the background.
@@ -15,9 +18,12 @@ The list of tools is in [TOOLS.md](TOOLS.md). Errors are in [TROUBLESHOOTING.md]
    `strings`, `xrefs`, `callgraph`, `function`, `graph_export`.
 5. Dirty writes must have `allow_writes` on: `rename`, `retype`, `comment`,
    `annotate`, `struct_define`. Write specifications with `spec_write`. `spec_export`
-   publishes them to `clean\specs\`.
-6. Clean: `spec_read`, `spec_list`, `spec_export`. The clean side reads the
-   published files only, never the index.
+   publishes them to `clean\specs\` as Markdown files plus `specs.json` and `audit-summary.md`.
+   In TOOLS.md, `writes: no` for `spec_write` means that it does not change the Ghidra project.
+   It writes to the index.
+6. Clean: `spec_read`, `spec_list`, `spec_export`, and the redacted `projects`,
+   `project_open` and `project_info`. The clean side reads the published files only,
+   never the index.
 
 The project folder `<projects_root>\<name>\` holds `dirty\` (analysis data) and
 `clean\` (specifications and deny-rule files).
@@ -28,8 +34,10 @@ The catalog (`src/airlock/config/catalog.py`) lists every tool by set. [TOOLS.md
 
 
 Off by default: sets `delphi` and `dotnet`, and tool `patch_bytes`.
-Always on (cannot be disabled): `spec_read`, `spec_list`, `index_status`,
+Always on (`disabled_tools` cannot remove them): `spec_read`, `spec_list`, `index_status`,
 `program_scan`, `project_create`, `projects`, `project_open`, `project_info`.
+Before a project is open, only `projects`, `project_open`, `project_create`, `program_scan`
+and `project_info` work. Every other tool, `index_status` too, returns `error unbound`.
 
 ## Output rules
 
@@ -122,7 +130,8 @@ and `airlock config validate` to check the file.
 - Locations: `ghidra_dir`, `jdk_dir`, `ilspycmd`, `idr_kb_dir` (IDR files),
   `delphi_sigdb_dir` (Delphi signature databases), `warp_dir` (WARP libraries),
   `projects_root`, `index_dir`.
-- A project overlay can change single keys.
+- A project overlay file is not loaded by the server. Only `airlock config --overlay <file>`
+  reads one.
 
 Data (Ghidra projects, index) lives in `%LOCALAPPDATA%\airlock`. Consider a
 Windows Defender exclusion for that folder: real-time scanning slows Ghidra's

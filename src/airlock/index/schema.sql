@@ -1,4 +1,4 @@
--- airlock index schema v3 (M1 subset of DESIGN.md section 4 plus export/xedge and the feature index).
+-- airlock index schema (SCHEMA_VERSION in store.py is the current version; DESIGN.md section 4 describes the tables).
 CREATE TABLE binary (
   id            INTEGER PRIMARY KEY,
   sha256        TEXT NOT NULL UNIQUE,

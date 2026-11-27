@@ -18,7 +18,7 @@ small agent context, dirty/clean spec separation.
 - **Tool sets.** Tools are grouped in sets. Hide a tool or a set with
   `disabled_tools` or `disabled_sets`.
 - **Clean room.** A `dirty` session analyses code and writes specifications.
-  A `clean` session exposes only the specification tools.
+  A `clean` session exposes only the specification tools and the redacted project tools.
 
 Windows-first. Targets: native PE (MSVC and MinGW builds of MFC, Qt and Delphi
 programs) and .NET.
@@ -58,6 +58,9 @@ Then register the server with your client:
 claude mcp add airlock -- C:\path\to\airlock\.venv\Scripts\airlock.exe serve --profile dirty
 ```
 
+`--profile dirty` locks the server to the dirty role. Without `--profile`, the session chooses
+its role at `project_open`.
+
 Settings live in `%APPDATA%\airlock\config.jsonc` only. There are no environment variables.
 Data (Ghidra projects, index) lives in `%LOCALAPPDATA%\airlock`. Consider a Windows Defender
 exclusion for that folder: real-time scanning slows Ghidra's project writes considerably.
@@ -65,7 +68,7 @@ exclusion for that folder: real-time scanning slows Ghidra's project writes cons
 ## Development
 
 - Install for development: `pip install -e .[dev]`. Check the install with `airlock doctor --start`.
-- Tests: `pytest -q` (1584 passed, 56 skipped). Tests run in parallel, at most 8 workers.
+- Tests: `pytest -q` (1586 passed, 57 skipped). Tests run in parallel, at most 8 workers.
 - Ghidra tests: `pytest -q -m ghidra --binary=<exe>` or `--xbin=<folder>`. They run one at a time.
 - A new tool must be in `catalog.py` and registered with `@tool` in a module under
   `src/airlock/server/tools/`. Tool output must not contain hints (`tests/test_no_hints.py`).

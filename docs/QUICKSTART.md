@@ -44,6 +44,8 @@ claude mcp add airlock -- C:\path\to\airlock\.venv\Scripts\airlock.exe serve --p
 ```
 
 Start a new Claude Code session. The tools of airlock are now available.
+`--profile dirty` locks this server to the dirty role. Without `--profile`, the session
+chooses the role at `project_open`.
 For OpenCode and for the other install ways, see [Register with an MCP client](INSTALL.md#register-with-an-mcp-client).
 
 The sets `delphi` and `dotnet` are off by default. To turn them on, run this command and restart the client:
