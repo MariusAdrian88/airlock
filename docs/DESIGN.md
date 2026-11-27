@@ -1,7 +1,7 @@
 # airlock: design
 
 Status: draft v0.2 (2026-11-04)
-Target: Ghidra 12.1.4 PUBLIC, Windows x64, Python 3.10–3.13 (3.13 recommended)
+Target: Ghidra 12.1.4 PUBLIC, Windows x64, Python 3.12–3.13 (3.13 recommended)
 License: MIT
 
 Statements marked **[verify]** are assumptions that must be checked against

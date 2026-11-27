@@ -1,7 +1,7 @@
 # Handover
 
 Last updated: 2026-11-27. **Release 0.1.0** (tag `v0.1.0`, GitHub release with wheel and sdist).
-CI (`.github/workflows/ci.yml`) runs the unit tests on Python 3.10 and 3.13 for every push.
+CI (`.github/workflows/ci.yml`) runs the unit tests on Python 3.12 and 3.13 for every push.
 
 2026-11-27: the 4 catalog tools that returned `error not_implemented` are built: `type_inspect`, `type_search`
 (worker op over the program's DataTypeManager; enum/typedef/funcdef paths **[verify]** in Ghidra), `reindex`

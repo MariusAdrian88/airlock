@@ -14,7 +14,7 @@ from airlock import ghidra_install
 from airlock.config import Config, ConfigError, load_config
 from airlock.win import drives
 
-RECOMMENDED_PY = ((3, 10), (3, 13))
+RECOMMENDED_PY = ((3, 12), (3, 13))
 
 
 @dataclass

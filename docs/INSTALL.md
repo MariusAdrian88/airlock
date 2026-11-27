@@ -5,7 +5,7 @@ This page holds every install way. For the short path, use the [Quickstart](QUIC
 ## Requirements
 
 - Windows x64 (Linux/macOS can work but are not the primary target)
-- Python **3.13** (3.10–3.13 work; Ghidra bundles JPype wheels only up to 3.13)
+- Python **3.13** (3.12–3.13 work; Ghidra bundles JPype wheels only up to 3.13)
 - [Ghidra 12.1.4](https://github.com/NationalSecurityAgency/ghidra/releases)
 - JDK 21+ (e.g. Eclipse Temurin 21)
 

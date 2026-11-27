@@ -146,7 +146,7 @@ Each line starts with `[OK   ]`, `[WARN ]`, `[FAIL ]` or `[FIXED]`.
 
 | Message | Fix |
 |---|---|
-| `python`: the version is outside 3.10 to 3.13 (warning text: `airlock supports Python 3.10–3.13 only, use 3.13`) | Use Python 3.13. |
+| `python`: the version is outside 3.12 to 3.13 (warning text: `airlock supports Python 3.12–3.13 only, use 3.13`) | Use Python 3.13. |
 | `config`: no config file | Run `airlock init --ghidra <folder>`. |
 | `config`: the file is old | Run `airlock doctor --fix`, or `airlock config upgrade`. |
 | `data dir` or `projects root` on a network drive | Use a local disk. Change `index_dir` or `projects_root`. |

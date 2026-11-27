@@ -1,4 +1,4 @@
-"""Install-time fixes: Python 3.10 syntax, doctor --fix for ilspycmd, no-config doctor, error texts."""
+"""Install-time fixes: Python 3.12 syntax, doctor --fix for ilspycmd, no-config doctor, error texts."""
 
 import ast
 from pathlib import Path
@@ -16,7 +16,7 @@ def test_sources_parse_as_python_310():
     bad = []
     for p in sorted(SRC.rglob("*.py")):
         try:
-            ast.parse(p.read_text("utf-8-sig"), str(p), feature_version=(3, 10))
+            ast.parse(p.read_text("utf-8-sig"), str(p), feature_version=(3, 12))
         except SyntaxError as e:
             bad.append(f"{p.name}:{e.lineno}: {e.msg}")
     assert not bad, bad

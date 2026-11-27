@@ -10,7 +10,7 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Marius Stanciu" }]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
   "mcp>=2,<3",
   "json5>=0.9",
