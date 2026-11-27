@@ -243,8 +243,25 @@ def approve(st: Store, prefix: str = "", dry_run: bool = False) -> list[dict]:
         if not dry_run:
             with st.db:
                 st.db.execute("UPDATE spec SET status='final', updated_at=? WHERE id=?", (now(), full["id"]))
-                audit(st, "person", "spec_approve", f"{full['topic']}\n{full['body']}", "approved",
-                      f"{full['topic']} v{full['version']}")
+                record_approval(st, full)
+    return out
+
+
+def record_approval(st: Store, full: dict, via: str = "") -> None:
+    """The audit row of a person's approval (CLI, or the client's elicitation: ``via``)."""
+    audit(st, "person", "spec_approve", f"{full['topic']}\n{full['body']}", "approved",
+          f"{full['topic']} v{full['version']}" + (f" {via}" if via else ""))
+
+
+def unpublished_final(st: Store, pp: ProjectPaths, prefix: str = "") -> list[dict]:
+    """Latest specs (with body) that are final but not published at that version."""
+    pub = {e["topic"]: e.get("version") for e in published(pp)}
+    out = []
+    for c in latest(st, prefix):
+        if c["status"] == "final" and pub.get(c["topic"]) != c["version"]:
+            full = get_spec(st, c["topic"], version=c["version"])
+            if full is not None:
+                out.append(full)
     return out
 
 

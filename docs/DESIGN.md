@@ -95,7 +95,7 @@ bridge (xrefs, vtables, RTTI, renames) is ported into the worker, with the
 
 ```
 airlock/
-  cli.py                  # airlock serve | init | config | doctor | spec-approve | delphi-sigs
+  cli.py                  # airlock serve | init | config | doctor | spec-approve | guard | delphi-sigs
   doctor.py, ghidra_install.py, projects.py, logs.py, paths.py
   config/                 # jsonc loading, keys (single source), catalog, generated template, overlays, upgrade
   server/
@@ -1696,12 +1696,53 @@ The folders still matter to the clients. `project_create` writes deny rules into
 
 | Client | Deny rules written into `clean\` | Shell blocked? |
 |---|---|---|
-| Claude Code | `.claude\settings.json`: `permissions.deny` with `Read`/`Edit` of `//<abs>/dirty/**`, the manifest `airlock-project.jsonc`, the data folder (logs), the original program folder and `config.jsonc` (`//` = absolute from filesystem root, forward slashes; Windows drive form **[verify]**) | no: `cat`/`type` on the path still work; rules cover Read/Grep/Glob and @-mentions |
+| Claude Code | `.claude\settings.json`: `permissions.deny` with `Read`/`Edit` of `//<abs>/dirty/**`, the manifest `airlock-project.jsonc`, the data folder (logs), the original program folder and `config.jsonc` (`//` = absolute from filesystem root, forward slashes; Windows drive form **[verify]**), plus a `PreToolUse` hook that runs `airlock guard` (below) | the deny rules: no (`cat`/`type` on the path still work). The hook: narrowed, not closed |
 | OpenCode | `opencode.json`: `permission.external_directory {"*": "deny"}` (blocks paths outside the launch folder, bash included) **[verify]** | yes, for paths outside the launch folder **[verify]** |
-| Codex | `.codex\config.toml`: permission profile `airlock-clean` denying `<abs>/dirty/**`. The file is written, but only if it is missing; exact TOML nesting **[verify]** | per profile **[verify]** |
+| Codex | `.codex\config.toml`: profile `airlock-clean` (`default_permissions`, `[permissions.airlock-clean.filesystem]`: `":root" = "read"`, `":workspace_roots" = { "." = "write" }`, then `"<abs path>" = "deny"` for the dirty folder, the manifest, the data folder, the program folder and `config.jsonc`). Written when the file is missing or still starts with airlock's first line **[verified against docs 2026-11-27]** | yes: the sandbox enforces `deny` on every process it runs (**[verified]** with `codex sandbox`, Codex CLI 0.172.0, Windows: a shell read of a denied folder and file fails with access denied, the workspace stays writable) |
+
+**Codex facts.** Source: https://learn.chatgpt.com/docs/config-file/config-reference (moved from
+developers.openai.com/codex/config-reference), checked 2026-11-27. `default_permissions` names the profile
+(built-ins `:read-only`, `:workspace`, `:danger-full-access`; a custom name needs a `[permissions.<name>]` table
+and must not be combined with `sandbox_mode`). `permissions.<name>.filesystem.<path-or-glob>` takes `"read"`,
+`"write"` or `"deny"` (there is no `"none"`); keys are absolute paths, `~/...` or special tokens that start with
+`:` (`:root`, `:minimal`, `:workspace_roots`); `":workspace_roots"` takes a table of subpaths relative to each
+workspace root. Run on this machine (`codex sandbox -c ...` with exactly this table): `:root = "read"` is
+required, or the elevated Windows sandbox refuses to start (`requires effective :root read access`); a plain
+directory key (`"D:/x/dirty" = "deny"`) and a glob key (`"D:/x/dirty/**"`) both deny; Windows paths work with
+forward slashes and a drive letter. `extends = ":workspace"` did not replace the `:root` entry (**[verify]**,
+not used). Not verified: that Codex loads a project `.codex\config.toml` (`codex sandbox` ignored it; the
+documented project-config trust rules apply to a real session). The user's profile in `~\.codex\config.toml`
+takes the same table if the project file is not read.
+
+**Claude Code hook.** Source: https://code.claude.com/docs/en/hooks, checked 2026-11-27. `settings.json`:
+`hooks.PreToolUse` is a list of `{ "matcher": "A|B", "hooks": [ { "type": "command", "command": ..., "args": [...],
+"timeout": s } ] }`; with `args` the command is spawned directly (no shell quoting). A matcher with only letters,
+digits, `_`, `|` is an exact tool-name list. stdin is JSON with `tool_name`, `tool_input` and `cwd`; `tool_input`
+is `command` (Bash and PowerShell), `file_path` (Read, Write, Edit; absolute, backslashes on Windows) or `path` /
+`pattern` (Grep, Glob). Exit code 2 blocks the call and shows stderr to the model; exit 0 allows; any other code
+does not block. `airlock project_create` writes the entry with `sys.executable -m airlock guard --deny-dir ...
+--deny-file ...` (the same paths as the deny rules). The entry is merged like the deny rules: the user's hooks
+stay, and the entry airlock owns (args contain `-m airlock guard`) is replaced in place, so a reinstall that
+changes the interpreter path leaves one entry; a dirty `project_open` rewrites it when the read-back differs.
+`airlock guard` fails closed: unreadable JSON, a missing `tool_input` or any internal error exits 2, never 1. Cost is about 0.13 s per tool call (no pyghidra, no config load).
+
+`airlock guard` blocks (exit 2, one line on stderr) a Bash or PowerShell command that mentions a denied path, and
+a Read, Grep, Glob, Edit, Write or NotebookEdit whose path lies in a denied folder (Grep and Glob also when the
+path is a parent of one). It compares lowercase with forward slashes on Windows and also catches: relative paths
+and `..` / `.` segments resolved against the hook's `cwd`; the Git-Bash forms `/d/...` and `/mnt/d/...`;
+`\\?\` prefixes; UNC admin shares (`\\host\d$\...`); `~1` short names when the path exists; wildcard tokens
+(`..\*\*`) that could match a denied path; `-Path:` forms.
+
+**What the hook cannot do.** It reads the command text. A command can build a path at run time
+(`$p = 'di' + 'rty'`, environment variables, `%CD%`, a here-string, `cd ..; cat dirty/*` split over calls,
+`Get-ChildItem -Recurse` on a parent folder, a script file the agent wrote earlier, base64). The hook narrows
+what an honest or careless agent can do; it does not close Bash. A real boundary is a separate OS user or
+sandbox (the Codex profile is one), or running the clean session in a folder tree that does not contain
+`dirty\`. The deny rules and the hook are a convenience for a clean agent that behaves, not a guarantee.
 
 Existing user files in `clean\` are never overwritten: the JSON files are
-merged (the user's entries win), the Codex TOML is skipped when present. After the merge each
+merged (the user's entries win), the Codex TOML is skipped when present (unless it still starts with
+airlock's first line). After the merge each
 JSON file is read back; a rule that is missing is reported by `project_create` as
 `deny rules not applied: <file>` instead of "written". The dirty folder gets
 `.claude\settings.json` with `Edit(//<abs>/clean/**)`, so the dirty agent's file tools cannot put
@@ -1721,7 +1762,7 @@ not used because their resolution is unconfirmed in all three clients.
 - One agent session that both decompiles and implements is not clean room,
   whatever the tooling does. The two folders make the separation visible;
   the deny rules in `clean\` stop the clean agent's own file tools from
-  reading `..\dirty` (not a guarantee).
+  reading `..\dirty` (not a guarantee; see the hook limits above).
 
 ### Publishing specs
 
@@ -1790,7 +1831,14 @@ prefix that are no longer final are withdrawn (file and entry removed).
 - Spec approval: config `require_spec_review` (default `false`). When `true`, `spec_write` with
   `status=final` and `spec_export` return `error needs_approval` and name
   `airlock spec-approve <project>`. That CLI command prints the reviewed specs; with `--yes` it
-  sets them to `final` and publishes them. An MCP elicitation path is not built.
+  sets them to `final` and publishes them. Elicitation: when the client declared the `elicitation` capability,
+  `spec_write` with `status=final` and `spec_export` ask the user through the client (topic, title and the spec
+  text, up to 700 characters per spec; one `approve` checkbox). Accept with `approve` set = the same effect as
+  `spec-approve` (reviewed specs become final, `spec_export` publishes; a final `spec_write` is stored final) and
+  the same audit row (`spec_approve`, profile `person`, detail ends `via elicitation`). Decline, cancel, an
+  unchecked box, an error or no capability = `error needs_approval`. The answer comes from the client's user;
+  no tool parameter can approve. The prompt shows spec text only (no provenance, addresses or notes). Whether a
+  given client shows the prompt to the user (and does not auto-answer) is the client's behaviour.
 - `spec_read` (clean) refuses a published file with more than one hard link. Topics are lowercase path
   segments (`a-z0-9._-`), which also name the published file.
 - Spec versions are immutable rows (`UNIQUE (topic, version)`); specs, provenance and audit
@@ -1809,7 +1857,7 @@ tool and profile, date range). The clean side implements from the exported
 document. Planned, not built: a dirty-only CLI command that exports the specs
 with their provenance as a legal file (never exposed as a tool). No such
 command exists in `cli.py`; the commands are `serve`, `init`, `config`,
-`doctor`, `spec-approve` and `delphi-sigs`.
+`doctor`, `spec-approve`, `guard` and `delphi-sigs`.
 
 ### Legal basis (informational, not legal advice)
 

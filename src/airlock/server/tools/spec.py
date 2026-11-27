@@ -8,7 +8,7 @@ addresses, notes or code.
 from __future__ import annotations
 
 from airlock.projects import ProjectPaths
-from airlock.server import roles, specs as sp
+from airlock.server import elicit, roles, specs as sp
 from airlock.server import specfilter
 from airlock.server.budget import CursorError, fit_lines, resume_lines
 from airlock.server.context import ServerContext
@@ -59,7 +59,8 @@ def spec_write(ctx: ServerContext, topic: str, title: str, body: str, sources: s
         return bad
     if status not in sp.STATUSES:
         return sp.err("bad_status", f"status '{status}' is not one of draft, reviewed, final")
-    if status == "final" and _needs_review(ctx):
+    review = status == "final" and _needs_review(ctx)
+    if review and not elicit.available():
         return _review_error(pp)
     if not title or len(title) > sp.MAX_TITLE:
         return sp.err("bad_title", f"the title must be 1 to {sp.MAX_TITLE} characters")
@@ -73,7 +74,14 @@ def spec_write(ctx: ServerContext, topic: str, title: str, body: str, sources: s
     srcs = sp.parse_sources(st, sources)
     if isinstance(srcs, str):
         return srcs
+    if review and not elicit.ask(elicit.spec_message(
+            pp.name, [{"topic": topic, "version": "", "title": title, "body": body}],
+            "approve this specification as final?")):
+        return _review_error(pp)
     sid, ver, created = sp.write_spec(st, ctx.session.role, topic, title, body, status, srcs)
+    if review and created:
+        with st.db:
+            sp.record_approval(st, {"topic": topic, "version": ver, "body": body}, "via elicitation")
     if not created:
         return f"spec {sid} {topic} v{ver} {status} unchanged: the text is the same as the latest version."
     notes = "".join(f' (stored as observation: "{x.note}")' for x in srcs if x.note)
@@ -159,9 +167,14 @@ def spec_export(ctx: ServerContext, topic_prefix: str = "", format: str = "md") 
     if _is_clean(ctx):
         n = len([e for e in sp.published(pp) if e["topic"].startswith(prefix)])
         return f"{n} published specs in {pp.specs}."
-    if _needs_review(ctx):
-        return _review_error(pp)
     st = ctx.indexer.store(pp.name)
+    if _needs_review(ctx):
+        todo = (sp.approve(st, prefix, dry_run=True) + sp.unpublished_final(st, pp, prefix)
+                if elicit.available() else [])
+        if not todo or not elicit.ask(elicit.spec_message(
+                pp.name, todo, f"approve and publish {len(todo)} specs to the clean folder?")):
+            return _review_error(pp)
+        sp.approve(st, prefix)      # the person's yes: reviewed -> final, audit row 'spec_approve'
     final, skipped, gone, refused = sp.publish(st, pp, ctx.session.role, prefix)
     extra = (f", {skipped} not final and left out" if skipped else "") + (
         f", {len(refused)} failed the filter and left out ({', '.join(refused)})" if refused else "") + (

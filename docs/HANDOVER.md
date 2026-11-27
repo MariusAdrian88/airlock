@@ -11,11 +11,17 @@ WinMTR64 (real-data target); enum/typedef/funcdef paths **[verified]** there too
 reader, sequential layout offsets (`DOTNET_VERSION` 8), enum names in IL listings (DESIGN §11). A GitHub wiki user manual (26 pages) is published; it follows the code where
 DESIGN.md is out of date (worker ping/restart, `airlock close`, cursors in memory, schema names, package layout).
 
+Done 2026-11-27:
+- Fix pass R4: the fix-up pass now runs up to `MAX_ROUNDS` 4 rounds on call targets of functions it just made
+  (`FIX_VERSION` 7). Tile Studio first index: 97 -> 6 orphan call targets (all `inside_instruction`), 5275 -> 5378
+  functions.
+- Clean room: `airlock guard` PreToolUse hook written into `clean\.claude\settings.json` (narrows Bash, cannot close
+  it; fails closed on bad input; an airlock entry is replaced in place on a dirty `project_open`); Codex profile
+  verified with `codex sandbox` (needs `":root" = "read"`; project `.codex\config.toml` loading not verified); spec
+  approval by MCP elicitation (`server/elicit.py`).
+
 Next (in this order):
-- Fix pass on a fresh index: Tile Studio still has about 97 direct call targets with no function after the first
-  index (on-demand creation makes them); see `tests/realdata/README.md`.
-- Clean room: Bash in Claude Code is not covered by the deny rules; the Codex TOML format is **[verify]**; spec approval
-  has no MCP elicitation path (CLI `airlock spec-approve` only).
+- Real session check: Claude Code runs the guard hook; a client shows the elicitation prompt to the user.
 - Spec quality: one clean-room reconstruction run (dirty specs -> clean reimplementation -> differential tests) on
   the fixed filter.
 Test policy: one regression test per real fix; run the test files of the changed modules; the full suite only for
@@ -37,7 +43,7 @@ fixture only (gitignored via a generic `tests/fixtures/` rule plus the exact
 path in `.git/info/exclude`). Never name it or quote anything from it in
 tracked files or commit messages; results live in local memory notes only.
 
-Tests: `pytest -q` → 1586 passed, 57 skipped (~1-3 min; pytest-xdist, at most 8 workers by default; Ghidra runs with `--binary`/`--xbin` are serial). Ghidra suites:
+Tests: `pytest -q` → 1594 passed, 58 skipped (~1-3 min; pytest-xdist, at most 8 workers by default; Ghidra runs with `--binary`/`--xbin` are serial). Ghidra suites:
 `pytest -q -m ghidra --binary=<exe>` (notepad copy) and
 `--xbin=<folder>` (an exe + a DLL it imports, from System32).
 
@@ -214,8 +220,8 @@ An audit of the clean-room gate found one real leak and several gaps. Fixed, wit
   folder gets `Edit(clean/**)`; every JSON file is read back and a missing rule is reported. Codex TOML is still **[verify]**.
 - `spec_read` (clean) refuses a published file with `st_nlink > 1`.
 - Config `require_spec_review` (default false): when true an agent cannot set `final` or publish; a person runs
-  `airlock spec-approve <project> [--prefix P] [--yes]`. No MCP elicitation yet.
-- Open: Bash in Claude Code is not covered by deny rules; the filter is a heuristic; a 16-byte GUID or a 32-digit hash
+  `airlock spec-approve <project> [--prefix P] [--yes]`, or the client prompt (elicitation).
+- Open: Bash in Claude Code is only narrowed by the guard hook; the filter is a heuristic; a 16-byte GUID or a 32-digit hash
   written as hex is rejected as a byte run.
 
 ## Working rules for this project

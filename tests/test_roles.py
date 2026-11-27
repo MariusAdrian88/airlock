@@ -280,11 +280,11 @@ def test_deny_rules(tmp_path):
     rule = "//" + str(pp.dirty.resolve()).replace("\\", "/")
     cs = json.loads((pp.clean / ".claude" / "settings.json").read_text("utf-8"))
     assert cs["permissions"]["deny"][:2] == [f"Read({rule}/**)", f"Edit({rule}/**)"]
-    assert set(cs) == {"permissions"} and set(cs["permissions"]) == {"deny"}
+    assert set(cs) == {"permissions", "hooks"} and set(cs["permissions"]) == {"deny"}
     assert json.loads((pp.clean / "opencode.json").read_text("utf-8")) == {
         "permission": {"external_directory": {"*": "deny"}}}
     toml = (pp.clean / ".codex" / "config.toml").read_text("utf-8")
-    assert 'default_permissions = "airlock-clean"' in toml and "dirty/**" in toml
+    assert 'default_permissions = "airlock-clean"' in toml and "dirty\"" in toml
 
 
 def test_deny_rules_merge_and_keep_existing(tmp_path):

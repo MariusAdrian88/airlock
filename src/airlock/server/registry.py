@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 import anyio.to_thread
+from mcp.server.mcpserver import Context
 
 from airlock.config.catalog import CATALOG
 from airlock.server import roles
@@ -164,7 +165,9 @@ def bind(impl: ToolImpl, ctx: Any) -> Callable[..., Any]:
     params = [p.replace(annotation=hints.get(p.name, p.annotation))
               for p in list(sig.parameters.values())[1:]]
 
-    async def bound(*args: Any, **kwargs: Any) -> str:
+    async def bound(*args: Any, mcp_ctx: Context, **kwargs: Any) -> str:
+        from airlock.server import elicit
+        elicit.ELICITOR.set(elicit.Elicitor(mcp_ctx))
         refusal = _refusal(ctx, impl.name, args, kwargs)
         if refusal is not None:
             return refusal
@@ -174,8 +177,10 @@ def bind(impl: ToolImpl, ctx: Any) -> Callable[..., Any]:
 
     bound.__name__ = impl.name
     bound.__doc__ = impl.description
-    bound.__signature__ = sig.replace(parameters=params, return_annotation=str)  # type: ignore[attr-defined]
-    bound.__annotations__ = {p.name: p.annotation for p in params} | {"return": str}
+    ctx_param = inspect.Parameter("mcp_ctx", inspect.Parameter.KEYWORD_ONLY, annotation=Context)
+    bound.__signature__ = sig.replace(  # type: ignore[attr-defined]
+        parameters=[*params, ctx_param], return_annotation=str)
+    bound.__annotations__ = {p.name: p.annotation for p in params} | {"mcp_ctx": Context, "return": str}
     return bound
 
 

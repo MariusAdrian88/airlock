@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import struct
+import sys
 import threading
 import time
 import zlib
@@ -257,6 +258,33 @@ def _claude_rule_path(p: Path) -> str:
     return "//" + str(p.resolve()).replace("\\", "/")
 
 
+def _is_guard_entry(x: object) -> bool:
+    """A hook entry that airlock owns: a command whose args contain ``-m airlock guard``."""
+    if not isinstance(x, dict):
+        return False
+    for h in x.get("hooks") or []:
+        a = h.get("args") if isinstance(h, dict) else None
+        if isinstance(a, list) and any(a[i:i + 3] == ["-m", "airlock", "guard"] for i in range(len(a))):
+            return True
+    return False
+
+
+def _merge_list(cur: list, new: list) -> list:
+    """Append the new items; an airlock guard entry replaces the old ones in place (no second entry
+    after a reinstall); every other entry of the user stays."""
+    out = list(cur)
+    for x in new:
+        if _is_guard_entry(x):
+            idx = [i for i, y in enumerate(out) if _is_guard_entry(y)]
+            if idx:
+                out[idx[0]] = x
+                out = [y for i, y in enumerate(out) if i not in idx[1:]]
+                continue
+        if x not in out:
+            out.append(x)
+    return out
+
+
 def _merge_json(path: Path, patch: dict) -> None:
     cur: dict = {}
     if path.exists():
@@ -270,7 +298,7 @@ def _merge_json(path: Path, patch: dict) -> None:
         if isinstance(v, dict) and isinstance(cur.get(k), dict):
             for k2, v2 in v.items():
                 if isinstance(v2, list) and isinstance(cur[k].get(k2), list):
-                    cur[k][k2] = cur[k][k2] + [x for x in v2 if x not in cur[k][k2]]
+                    cur[k][k2] = _merge_list(cur[k][k2], v2)
                 elif isinstance(v2, dict) and isinstance(cur[k].get(k2), dict):
                     cur[k][k2] = {**v2, **cur[k][k2]}  # the user's entries win
                 else:
@@ -298,12 +326,28 @@ def _applied(path: Path, patch: dict) -> bool:
         return False
 
 
+GUARD_MATCHER = "Bash|PowerShell|Read|Grep|Glob|Edit|Write|NotebookEdit"
+
+
+def _guard_hook(pp: ProjectPaths, deny_dirs: list[Path], deny_files: list[Path]) -> dict:
+    """The PreToolUse hook (exec form: ``command`` is spawned with ``args``, no shell quoting) that runs
+    ``airlock guard`` with the same denied paths as the deny rules. DESIGN 9."""
+    args = ["-m", "airlock", "guard"]
+    for d in (pp.dirty, *map(Path, deny_dirs)):
+        args += ["--deny-dir", str(d.resolve())]
+    for f in (pp.manifest, *map(Path, deny_files)):
+        args += ["--deny-file", str(f.resolve())]
+    return {"matcher": GUARD_MATCHER,
+            "hooks": [{"type": "command", "command": sys.executable, "args": args, "timeout": 10}]}
+
+
 def _deny_patches(pp: ProjectPaths, deny_dirs: list[Path], deny_files: list[Path]) -> list[tuple[Path, dict]]:
     rule = _claude_rule_path(pp.dirty)
     dirs = [_claude_rule_path(Path(d)) + "/**" for d in deny_dirs]
     files = [_claude_rule_path(pp.manifest), *(_claude_rule_path(Path(x)) for x in deny_files)]
     deny = [f"Read({rule}/**)", f"Edit({rule}/**)", *(f"{t}({p})" for p in files + dirs for t in ("Read", "Edit"))]
-    return [(pp.clean / ".claude" / "settings.json", {"permissions": {"deny": deny}}),
+    return [(pp.clean / ".claude" / "settings.json",
+             {"permissions": {"deny": deny}, "hooks": {"PreToolUse": [_guard_hook(pp, deny_dirs, deny_files)]}}),
             (pp.clean / "opencode.json", {"permission": {"external_directory": {"*": "deny"}}}),
             (pp.dirty / ".claude" / "settings.json",
              {"permissions": {"deny": [f"Edit({_claude_rule_path(pp.clean)}/**)"]}})]
@@ -314,6 +358,26 @@ def deny_rules_current(pp: ProjectPaths, deny_dirs: Iterable[Path] = (), deny_fi
     return all(_applied(f, patch) for f, patch in _deny_patches(pp, list(deny_dirs), list(deny_files)))
 
 
+CODEX_MARK = "# airlock: keep the clean session out of dirty data."
+
+
+def _toml_key(p: Path) -> str:
+    return '"' + str(p.resolve()).replace("\\", "/") + '"'
+
+
+def _codex_toml(pp: ProjectPaths, deny_dirs: list[Path], deny_files: list[Path]) -> str:
+    """Codex permission profile (config reference: ``default_permissions``, ``permissions.<name>.filesystem``
+    with ``read`` / ``write`` / ``deny`` per absolute path). ``:root`` read is needed by the elevated
+    Windows sandbox. The deny is enforced by the sandbox, so it covers shell commands too."""
+    denied = [pp.dirty, pp.manifest, *map(Path, deny_dirs), *map(Path, deny_files)]
+    return (CODEX_MARK + " Rewritten by airlock until you remove this line.\n"
+            'default_permissions = "airlock-clean"\n\n'
+            "[permissions.airlock-clean.filesystem]\n"
+            '":root" = "read"\n'
+            '":workspace_roots" = { "." = "write" }\n'
+            + "".join(f'{_toml_key(p)} = "deny"\n' for p in denied))
+
+
 def write_clean_deny_rules(pp: ProjectPaths, deny_dirs: Iterable[Path] = (),
                            deny_files: Iterable[Path] = ()) -> list[str]:
     """Deny rules that keep the clean agent's file tools away from dirty data, and the dirty agent's
@@ -322,7 +386,8 @@ def write_clean_deny_rules(pp: ProjectPaths, deny_dirs: Iterable[Path] = (),
     Clean side (Claude Code, OpenCode, Codex): the sibling dirty folder, the manifest, and the extra
     ``deny_dirs`` / ``deny_files`` (the data folder with the logs, the original program folder, the
     config file). Existing user files are merged (JSON; the user's entries win) or left alone (Codex
-    TOML). Every JSON file is read back: a rule that is not in it is reported as
+    TOML, unless it still carries airlock's first line). The Claude settings also get the ``airlock guard``
+    PreToolUse hook. Every JSON file is read back: a rule that is not in it is reported as
     ``deny rules not applied: <file>`` instead of the file name. Returns one line per file."""
     deny_dirs, deny_files = list(deny_dirs), list(deny_files)
     pp.clean.mkdir(parents=True, exist_ok=True)
@@ -332,17 +397,9 @@ def write_clean_deny_rules(pp: ProjectPaths, deny_dirs: Iterable[Path] = (),
         _merge_json(f, patch)
         out.append(str(f) if _applied(f, patch) else f"deny rules not applied: {f}")
     f = pp.clean / ".codex" / "config.toml"
-    if not f.exists():
-        denied = [pp.dirty, pp.manifest, *map(Path, deny_dirs), *map(Path, deny_files)]
-        lines = "".join(f'"{str(p.resolve()).replace(chr(92), "/")}{"/**" if p in [pp.dirty, *map(Path, deny_dirs)] else ""}" = "deny"\n'
-                        for p in denied)
+    if not f.exists() or f.read_text("utf-8-sig").startswith(CODEX_MARK):
         f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_text(
-            "# airlock: keep the clean session out of dirty data. [verify] schema\n"
-            'default_permissions = "airlock-clean"\n\n'
-            "[permissions.airlock-clean.filesystem]\n"
-            f'":workspace_roots" = {{ "." = "write" }}\n{lines}',
-            "utf-8")
+        f.write_text(_codex_toml(pp, deny_dirs, deny_files), "utf-8")
         out.append(str(f))
     return out
 

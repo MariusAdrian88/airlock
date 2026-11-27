@@ -1,4 +1,4 @@
-"""Command line: airlock serve | init | config | doctor."""
+"""Command line: airlock serve | init | config | doctor | spec-approve | guard | delphi-sigs."""
 
 from __future__ import annotations
 
@@ -83,6 +83,13 @@ def _cmd_spec_approve(args: argparse.Namespace) -> int:
         print(f"approved {len(todo)}; published {len(final)} specs to {pp.specs}"
               + (f"; {len(refused)} failed the filter" if refused else "") + (f"; {gone} withdrawn" if gone else ""))
     return 0
+
+
+def _cmd_guard(args: argparse.Namespace) -> int:
+    """Claude Code PreToolUse hook of a clean folder: hook JSON on stdin, exit 2 blocks the tool call."""
+    from airlock import guard
+
+    return guard.run(args.deny_dir, args.deny_file, sys.stdin.read(), False if args.case_sensitive else None)
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -319,6 +326,12 @@ def main(argv: list[str] | None = None) -> int:
     a.add_argument("--prefix", default="", help="only topics that start with this text")
     a.add_argument("--yes", action="store_true", help="approve and publish (without it: print the specs only)")
     a.set_defaults(fn=_cmd_spec_approve)
+
+    u = sub.add_parser("guard", help="PreToolUse hook: block tool calls that reach denied paths (reads stdin)")
+    u.add_argument("--deny-dir", action="append", default=[], help="denied folder (repeatable)")
+    u.add_argument("--deny-file", action="append", default=[], help="denied file (repeatable)")
+    u.add_argument("--case-sensitive", action="store_true", help="compare paths case-sensitively (default on Windows: not)")
+    u.set_defaults(fn=_cmd_guard)
 
     d = sub.add_parser("doctor", help="check the installation")
     d.add_argument("--profile", default=None)

@@ -219,5 +219,8 @@ After `uv tool install` (method C), the OpenCode command is only
 other role then returns `error wrong_role`. Without `--profile`, the server lists the tools of
 the dirty role and the session chooses its role at `project_open` (then it cannot change).
 For clean-room work, register a second server with `--profile clean` and use it in a
-**separate** session. The clean side only ever sees specifications.
+**separate** session. The clean side only ever sees specifications. Start the clean session in the
+project's `clean\` folder: `project_create` put the deny rules, the `airlock guard` hook (Claude Code) and the
+Codex profile there. The hook uses the Python of the install that created the project; after you move or
+reinstall airlock, open the dirty project once (it rewrites missing rules) or rerun `project_create`.
 
