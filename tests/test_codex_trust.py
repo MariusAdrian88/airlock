@@ -1,4 +1,8 @@
 """Codex trust for the clean folder (the user's Codex config, CODEX_HOME)."""
+import json
+import os
+import tomllib
+
 import pytest
 
 from airlock import projects as P
@@ -33,15 +37,60 @@ def test_existing_untrusted_entry_is_set_in_place(tmp_path, codex):
     pp = _pp(tmp_path)
     key = str(pp.clean.resolve()).lower()
     codex.write_bytes(f"[projects.'{key}']\ntrust_level = \"untrusted\"\n[other]\na = 1\n".encode())
+    linked = tmp_path / "linked.toml"
+    os.link(codex, linked)
     assert P.codex_trusted(pp.clean) is False
     P.ensure_codex_trust(pp.clean)
     assert codex.read_text("utf-8") == f"[projects.'{key}']\ntrust_level = \"trusted\"\n[other]\na = 1\n"
+    assert linked.read_bytes() == codex.read_bytes()
 
 
 def test_trusting_the_parent_does_not_count(tmp_path, codex):
     pp = _pp(tmp_path)
     codex.write_bytes(f"[projects.'{str(pp.root).lower()}']\ntrust_level = \"trusted\"\n".encode())
     assert P.codex_trusted(pp.clean) is False
+
+
+def test_apostrophe_in_clean_path_produces_valid_toml(tmp_path, codex):
+    pp = _pp(tmp_path / "owner's workspace")
+    before = b'\xef\xbb\xbfmodel = "custom"\r\n'
+    codex.write_bytes(before)
+    P.ensure_codex_trust(pp.clean)
+    contents = codex.read_bytes()
+    assert contents.startswith(before)
+    projects = tomllib.loads(contents.decode("utf-8-sig"))["projects"]
+    assert len(projects) == 1
+    key, settings = next(iter(projects.items()))
+    assert key.replace("\\", "/") == pp.clean.resolve().as_posix().lower()
+    assert settings == {"trust_level": "trusted"}
+    assert P.codex_trusted(pp.clean) is True
+    assert P.ensure_codex_trust(pp.clean) is None and codex.read_bytes() == contents
+
+
+def test_escaped_project_table_is_updated_in_place(tmp_path, codex):
+    pp = _pp(tmp_path / "owner's workspace")
+    key = str(pp.clean.resolve()).lower()
+    before = f'[projects.{json.dumps(key)}]\n"trust_level" = "untrusted" # note\nextra = true\n'
+    codex.write_bytes(before.encode())
+    P.ensure_codex_trust(pp.clean)
+    after = codex.read_bytes().decode()
+    assert after == before.replace('"untrusted"', '"trusted"')
+    assert P.codex_trusted(pp.clean) is True
+
+
+def test_invalid_global_toml_is_preserved_and_reported(tmp_path, codex):
+    from airlock import doctor
+    pp = _pp(tmp_path)
+    before = b'model = "missing end quote\n'
+    codex.write_bytes(before)
+    out = P.write_clean_deny_rules(pp)
+    assert codex.read_bytes() == before
+    assert any(str(codex) in line and "TOML" in line for line in out)
+    cfg = type("C", (), {"projects_root": tmp_path / "projects"})()
+    checks = []
+    doctor._codex_trust_checks(cfg, True, checks.append)
+    assert [c.status for c in checks] == ["WARN"] and "TOML" in checks[0].detail
+    assert codex.read_bytes() == before
 
 
 def test_no_codex_home_writes_nothing(tmp_path, monkeypatch):

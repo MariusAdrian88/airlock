@@ -168,15 +168,20 @@ def spec_export(ctx: ServerContext, topic_prefix: str = "", format: str = "md") 
         n = len([e for e in sp.published(pp) if e["topic"].startswith(prefix)])
         return f"{n} published specs in {pp.specs}."
     st = ctx.indexer.store(pp.name)
+    todo = None
     if _needs_review(ctx):
-        todo = (sp.approve(st, prefix, dry_run=True) + sp.unpublished_final(st, pp, prefix)
-                if elicit.available() else [])
-        if not todo or not elicit.ask(elicit.spec_message(
+        todo = sp.approve(st, prefix, dry_run=True) + sp.unpublished_final(st, pp, prefix)
+        if todo and not elicit.ask(elicit.spec_message(
                 pp.name, todo, f"approve and publish {len(todo)} specs to the clean folder?"), todo):
             return _review_error(pp)
-        sp.approve(st, prefix)      # the person's yes: reviewed -> final, audit row 'spec_approve'
-    final, skipped, gone, refused = sp.publish(st, pp, ctx.session.role, prefix)
-    extra = (f", {skipped} not final and left out" if skipped else "") + (
+    try:
+        final, skipped, gone, refused = sp.publish(st, pp, ctx.session.role, prefix, approved=todo)
+    except sp.PublishConflict as e:
+        return sp.err("publish_conflict", str(e))
+    reason = "not eligible for this approval" if todo is not None else "not final"
+    extra = (f", {skipped} {reason} and left out" if skipped else "") + (
         f", {len(refused)} failed the filter and left out ({', '.join(refused)})" if refused else "") + (
         f", {gone} withdrawn" if gone else "")
+    if todo and len(final) < len(todo):
+        extra += f", {len(todo) - len(final)} from the prompt could not be published; review again"
     return f"published {len(final)} specs to {pp.specs}{extra}. Index: specs.json; audit-summary.md."

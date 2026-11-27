@@ -39,7 +39,7 @@ from airlock.server import cpp, delphi, dotnet, dotnet_meta, fnfix, idr, linking
 from airlock.server.bulk import SKIP_GROUPS, BulkScheduler
 from airlock.projects import (
     BUNDLE_SEP, ProjectPaths, bundle_entry_name, bundle_manifest, copy_artifact, detect, hash_file, list_projects,
-    project_paths, read_bundle_entry, read_manifest, read_sections, slugify, write_manifest,
+    manifest_lock, project_paths, read_bundle_entry, read_manifest, read_sections, slugify, write_manifest,
 )
 from airlock.worker.protocol import WorkerError
 
@@ -253,7 +253,6 @@ class Indexer:
         self._running: Job | None = None     # the job the queue thread is on
         self._runner: threading.Thread | None = None
         self._seq = itertools.count()
-        self._mf_lock = threading.RLock()
         self._switch = threading.Lock()      # the worker's open project changes under this lock only
         self._resumed: set[str] = set()
         self._waiters: dict[str, int] = {}     # project -> sessions waiting in ensure_open (guarded by _lock)
@@ -556,18 +555,23 @@ class Indexer:
                     continue
                 esha = hashlib.sha256(data).hexdigest()
                 dest = paths.artifacts / esha
-                if not dest.exists():
-                    tmp = dest.with_name(dest.name + ".part")
-                    tmp.write_bytes(data)
-                    tmp.replace(dest)
+                with manifest_lock(paths.manifest):
+                    if not dest.exists():
+                        tmp = dest.with_name(dest.name + ".part")
+                        tmp.write_bytes(data)
+                        tmp.replace(dest)
                 added.append({"path": rel, "group": "core", "kind": "pe", "size": e.size, "code_size": 0,
                               "est_funcs": 0, "sha256": esha, "state": "queued", "managed": True})
             if added:
                 plog.info("%s is a single-file bundle: %d entries queued", host, len(added))
         if not added:
             return 0
-        with self._mf_lock:
+        with manifest_lock(paths.manifest):
             cur = read_manifest(paths.manifest)
+            have = {f.get("path") for f in cur.get("files") or []}
+            added = [f for f in added if f["path"] not in have]
+            if not added:
+                return 0
             cur.setdefault("files", []).extend(added)
             cur.setdefault("added", []).append({"option": None, "files": [a["path"] for a in added]})
             write_manifest(paths.manifest, cur)
@@ -873,7 +877,9 @@ class Indexer:
     def _mf_update(self, project: str, sha: str, **fields: Any) -> None:
         """Set (or, with None, remove) fields on the manifest file entries with this sha256."""
         paths = self.paths(project)
-        with self._mf_lock:
+        if not paths.manifest.is_file():
+            return
+        with manifest_lock(paths.manifest):
             try:
                 man = read_manifest(paths.manifest)
             except (OSError, ValueError):
@@ -1196,15 +1202,16 @@ class Indexer:
         earlier programs that import this one."""
         st = self.store(job.project)
         bid = job.binary_id
-        with self._mf_lock:
+        path = self.paths(job.project).manifest
+        with manifest_lock(path):
             try:
-                man = read_manifest(self.paths(job.project).manifest)
+                man = read_manifest(path)
             except (OSError, ValueError):
                 man = None
             if man is not None and man.get("files"):
                 oh, rate = self.model(man["files"])
                 man["queue"] = {"s_per_mb": round(rate, 1), "overhead_s": round(oh, 1)}
-                write_manifest(self.paths(job.project).manifest, man)
+                write_manifest(path, man)
         me = st.get_binary_by_id(bid)
         assert me is not None
         job.step = "tables"

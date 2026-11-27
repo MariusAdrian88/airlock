@@ -108,11 +108,12 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 
 | Code | Cause | Fix |
 |---|---|---|
-| `bad_topic` | The topic is not a path of lowercase segments. | Use a topic like `file-format/document/record-header`. |
+| `bad_topic` | The topic has an invalid path segment or uses a name reserved for generated files. | Use a topic like `file-format/document/record-header`. |
 | `bad_title` | The title is empty or too long. | Use a title that is 1 to the limit in characters. |
 | `bad_body` | The body is empty or too long. | Use a body that is 1 to the limit in characters. |
 | `bad_status` | The status is not `draft`, `reviewed` or `final`. | Use one of these. |
 | `bad_format` | `spec_export` knows the format `md` only. | Use `md`. |
+| `publish_conflict` | A directory in `clean/specs` occupies the path for the generated `specs.json` or `audit-summary.md` file. | Move or rename the directory shown in the error, then retry the export. |
 | `bad_source` | A source item is not in a valid form. | Use a form that the message lists. |
 | `sources_required` | `spec_write` needs sources. | Add `sources`. |
 | `spec_has_code` | The text has a code block or code. Specifications may not carry code. | Describe the behaviour in prose and tables. |

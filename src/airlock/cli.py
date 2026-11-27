@@ -70,8 +70,8 @@ def _cmd_spec_approve(args: argparse.Namespace) -> int:
         return 2
     prefix = args.prefix.strip()
     with Store(pp.index_db) as st:
-        todo = sp.approve(st, prefix, dry_run=not args.yes)
-        if not todo:
+        todo = sp.approve(st, prefix, dry_run=True) + sp.unpublished_final(st, pp, prefix)
+        if not todo and not args.yes:
             print("no reviewed specs to approve")
             return 0
         for s in todo:
@@ -79,9 +79,14 @@ def _cmd_spec_approve(args: argparse.Namespace) -> int:
         if not args.yes:
             print(f"{len(todo)} specs read above. Run again with --yes to approve and publish them.")
             return 1
-        final, _, gone, refused = sp.publish(st, pp, "person", prefix)
-        print(f"approved {len(todo)}; published {len(final)} specs to {pp.specs}"
-              + (f"; {len(refused)} failed the filter" if refused else "") + (f"; {gone} withdrawn" if gone else ""))
+        try:
+            final, _, gone, refused = sp.publish(st, pp, "person", prefix, approved=todo)
+        except sp.PublishConflict as e:
+            print(f"airlock: {e}", file=sys.stderr)
+            return 2
+        print(f"approved {len(final)}; published {len(final)} specs to {pp.specs}"
+              + (f"; {len(refused)} failed the filter" if refused else "") + (f"; {gone} withdrawn" if gone else "")
+              + (f"; {len(todo) - len(final)} could not be published, review again" if len(final) < len(todo) else ""))
     return 0
 
 

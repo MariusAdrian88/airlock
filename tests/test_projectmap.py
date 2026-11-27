@@ -95,6 +95,17 @@ def test_frontier_skips_auto_functions_with_real_names(proj):
     assert total == before_total - 1
 
 
+def test_published_topics_follow_index_and_ignore_audit_summary(tmp_path):
+    pp = P.project_paths(tmp_path, "proj")
+    (pp.specs / "audit-summary.md").write_text("# Audit")
+    (pp.specs / "guide.md").write_text("# Guide")
+    assert [s["topic"] for s in pm.published_specs(pp)] == ["guide"]
+    assert P.count_specs(pp) == 1
+    (pp.specs / "specs.json").write_text('{"specs":[]}')
+    assert pm.published_specs(pp) == []
+    assert P.count_specs(pp) == 0
+
+
 def test_clean_map_has_no_code_names(proj):
     ctx, pp, st, _ = proj
     pm.set_purpose(st, "Edits brew logs with app.exe, see lib.dll near 0x00401100.")

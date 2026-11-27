@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import anyio
@@ -294,16 +295,31 @@ def test_deny_rules_merge_and_keep_existing(tmp_path):
     cj.parent.mkdir(parents=True)
     cj.write_text(json.dumps({"permissions": {"deny": ["Read(secret)"], "allow": ["Bash(ls)"]},
                               "x": 1}))
+    linked = tmp_path / "linked.json"
+    os.link(cj, linked)
     (pp.clean / ".codex").mkdir()
     (pp.clean / ".codex" / "config.toml").write_text("mine = true\n")
     P.write_clean_deny_rules(pp)
     cs = json.loads(cj.read_text("utf-8"))
     assert cs["x"] == 1 and cs["permissions"]["allow"] == ["Bash(ls)"]
+    assert linked.read_bytes() == cj.read_bytes()
     n = len(cs["permissions"]["deny"])
     assert cs["permissions"]["deny"][0] == "Read(secret)" and n == 5   # + dirty Read/Edit, manifest Read/Edit
     P.write_clean_deny_rules(pp)  # idempotent
     assert len(json.loads(cj.read_text("utf-8"))["permissions"]["deny"]) == n
     assert (pp.clean / ".codex" / "config.toml").read_text() == "mine = true\n"
+
+
+@pytest.mark.parametrize("content", [b'{\r\n', b'[1, 2]\n'])
+def test_deny_rules_preserve_invalid_client_settings(tmp_path, content):
+    pp = make_project(tmp_path)
+    cj = pp.clean / ".claude" / "settings.json"
+    cj.parent.mkdir(parents=True)
+    cj.write_bytes(content)
+    out = P.write_clean_deny_rules(pp)
+    assert cj.read_bytes() == content
+    assert any(str(cj) in line and "JSON" in line for line in out)
+    assert not P.deny_rules_current(pp)
 
 
 def test_projects_counts_binaries_from_the_index_when_the_manifest_has_none(tmp_path):

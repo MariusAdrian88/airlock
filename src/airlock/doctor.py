@@ -316,7 +316,7 @@ def _codex_trust_checks(cfg: Config, fix: bool, add) -> None:
                 P.ensure_codex_trust(pp.clean)
                 add(Check("FIXED", "codex trust", f"{n}: trusted {pp.clean} in {P.codex_user_config()}"))
                 continue
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 add(Check("WARN", "codex trust", f"{n}: could not write {P.codex_user_config()}: {e}"))
                 continue
         add(Check("WARN", "codex trust",

@@ -58,6 +58,15 @@ def test_runtime_names():
 
 # --- grouping on features -------------------------------------------------------
 
+def test_runtime_prefix_on_root_keeps_it_in_core_option(tmp_path):
+    make_pe(tmp_path / "Atlas.exe")
+    make_pe(tmp_path / "atl100.dll", dll=True)
+    scan = scan_program(tmp_path)
+    assert scan.root_exe == "Atlas.exe"
+    assert scan.recommended == "A"
+    assert [f.rel_path for f in scan.options[0].files] == ["Atlas.exe"]
+
+
 def test_groups_all_kinds():
     files = [
         sf("app.exe", dll=False, company="Acme Widgets Inc",

@@ -202,6 +202,51 @@ def test_export_publishes_final_only_and_audit(dctx):
     assert json.loads((pp.specs / "specs.json").read_text("utf-8"))["specs"] == []
 
 
+def test_export_reserves_audit_summary_and_withdraws_legacy_spec(dctx):
+    from airlock.server import specs as sp
+
+    topic = "audit-summary"
+    assert _w(dctx, topic=topic, status="final").startswith("error bad_topic:")
+    st = dctx.indexer.store("proj")
+    sp.write_spec(st, roles.DIRTY, topic, "Header", GOOD, "final", [])
+    pp = _pp(dctx)
+    path = pp.specs / f"{topic}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(GOOD, "utf-8")
+    (pp.specs / "specs.json").write_text(json.dumps({"specs": [{
+        "topic": topic, "version": 1, "file": f"{topic}.md",
+    }]}), "utf-8")
+    out = registry.call(dctx, "spec_export", topic_prefix="fmt/")
+    assert out.startswith("published 0 specs")
+    assert sp.published(pp) == []
+    assert (pp.specs / "audit-summary.md").read_text("utf-8").startswith("# Audit summary")
+
+
+@pytest.mark.parametrize("name", ["audit-summary.md", "specs.json"])
+def test_export_preserves_all_files_in_blocking_directory(dctx, name):
+    from airlock.server import specs as sp
+
+    st = dctx.indexer.store("proj")
+    pp = _pp(dctx)
+    topic = f"{name}/legacy"
+    assert _w(dctx, topic=topic).startswith("error bad_topic:")
+    sp.write_spec(st, roles.DIRTY, topic, "Header", GOOD, "draft", [])
+    legacy = pp.specs / name
+    legacy.mkdir()
+    matching = legacy / "legacy.md"
+    matching.write_text("User-authored file.", "utf-8")
+    unrelated = legacy / "keep.txt"
+    unrelated.write_text("Keep this file.", "utf-8")
+    _w(dctx, status="final")
+
+    out = registry.call(dctx, "spec_export")
+    assert matching.read_text("utf-8") == "User-authored file."
+    assert unrelated.read_text("utf-8") == "Keep this file."
+    assert out.startswith("error publish_conflict:") and name in out and "move or rename" in out
+    assert sp.published(pp) == []
+    assert not (pp.specs / "fmt/header.md").exists()
+
+
 def test_clean_session_reads_a_spec_and_nothing_else(dctx):
     _w(dctx, topic="fmt/a", status="final", body=GOOD)
     registry.call(dctx, "spec_export")

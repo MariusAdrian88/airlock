@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ import pytest
 from airlock.worker.protocol import WorkerError
 
 from airlock.projects import hash_file, read_manifest, write_manifest
+from airlock.server import indexer
 from airlock.server.scan import ScanOption, ScannedFile, ScanResult
 from airlock.server.tools import admin
 from airlock.server.tools import queue as qt
@@ -154,6 +156,38 @@ def test_priority_order_states_and_manifest(tmp_path):
     assert {ix.get_status(store, b.id)[0] for b in store.list_binaries()} == {"ready"}
     done = admin.index_status(ctx)
     assert "queue:" not in done and "analysed in" in done and done.count(" ready:") == 6
+
+
+def test_manifest_preserves_updates_from_two_indexers(tmp_path, monkeypatch):
+    ctx, entries = make_project(tmp_path, [("app.exe", "core", 1.0), ("lib.dll", "core", 1.0)])
+    other = make_ctx(tmp_path).indexer
+    path = ctx.indexer.paths("proj").manifest
+    first_read = threading.Event()
+    release = threading.Event()
+
+    def pause_after_read(path):
+        man = read_manifest(path)
+        if not first_read.is_set():
+            first_read.set()
+            assert release.wait(10)
+        return man
+
+    monkeypatch.setattr(indexer, "read_manifest", pause_after_read)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(ctx.indexer._mf_update, "proj", entries[0]["sha256"], state="ready")
+        try:
+            assert first_read.wait(10)
+            second = pool.submit(other._mf_update, "proj", entries[1]["sha256"], state="ready")
+            try:
+                second.result(timeout=0.5)
+            except TimeoutError:
+                pass
+        finally:
+            release.set()
+        first.result(timeout=10)
+        second.result(timeout=10)
+
+    assert [f["state"] for f in read_manifest(path)["files"]] == ["ready", "ready"]
 
 
 def test_model_priors_and_blend():

@@ -326,6 +326,8 @@ def assign_groups(files: list[ScannedFile], root_rel: str | None,
     groups: dict[str, str] = {}
     fw_root = root_rel is not None and is_framework_name(root_rel)   # a framework assembly chosen as root
     for f in pes:
+        if f.rel_path == root_rel:
+            continue  # the selected program starts the core dependency walk below
         if is_runtime_name(Path(f.rel_path).name) or (f.dotnet and not fw_root
                                                       and is_framework_name(f.rel_path)):
             groups[f.rel_path] = "runtime"

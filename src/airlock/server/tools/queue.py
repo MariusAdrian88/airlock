@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from airlock.projects import artifact_from_scan, read_manifest, write_manifest
+from airlock.projects import artifact_from_scan, manifest_lock, read_manifest, write_manifest
 from airlock.server.context import ServerContext
 from airlock.server.indexer import MANAGED_S, IndexerError
 from airlock.server.registry import tool
@@ -81,14 +81,19 @@ def program_add(ctx: ServerContext, option: str = "", files: str = "") -> str:
     if not new:
         return "nothing to add: those files are already in the project."
 
-    entries = []
-    for f in sorted(new, key=lambda x: x.rel_path.lower()):
-        sha = artifact_from_scan(scan.root, f.rel_path, pp)
-        entries.append({"path": f.rel_path, "group": f.group, "kind": f.kind, "size": f.size,
-                        "code_size": f.code_size, "est_funcs": f.est_funcs, "sha256": sha,
-                        "state": "queued", **({"managed": True} if f.managed else {})})
-    with ix._mf_lock:
+    with manifest_lock(pp.manifest):
         man = read_manifest(pp.manifest)
+        have = {f.get("path") for f in man.get("files") or []}
+        entries = []
+        for f in sorted(new, key=lambda x: x.rel_path.lower()):
+            if f.rel_path in have:
+                continue
+            sha = artifact_from_scan(scan.root, f.rel_path, pp)
+            entries.append({"path": f.rel_path, "group": f.group, "kind": f.kind, "size": f.size,
+                            "code_size": f.code_size, "est_funcs": f.est_funcs, "sha256": sha,
+                            "state": "queued", **({"managed": True} if f.managed else {})})
+        if not entries:
+            return "nothing to add: those files are already in the project."
         man.setdefault("files", []).extend(entries)
         man.setdefault("added", []).extend(
             [{"option": option.strip().upper() or None, "files": [e["path"] for e in entries]}])

@@ -12,8 +12,10 @@ import struct
 import sys
 import threading
 import time
+import tomllib
 import zlib
 from collections.abc import Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -148,18 +150,30 @@ def atomic_write_text(path: Path, text: str, newline: str | None = None) -> None
 
 def write_manifest(path: Path, data: dict) -> None:
     """JSONC with a header comment; atomic replace."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".part")
-    tmp.write_text(MANIFEST_HEADER + json.dumps(data, indent=2, ensure_ascii=False) + "\n", "utf-8")
-    for attempt in range(25):  # Windows: replace fails while a reader has the file open
-        try:
-            tmp.replace(path)
-            return
-        except PermissionError:
-            if attempt == 24:
-                raise
-            time.sleep(0.02)
+    atomic_write_text(path, MANIFEST_HEADER + json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+@contextmanager
+def manifest_lock(path: Path):
+    """Serialize a manifest read/modify/write across threads and processes."""
+    # Keep this file in place so every writer locks the same file, even after a crash.
+    with path.with_name(path.name + ".lock").open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import errno
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as e:
+                    if e.errno != errno.EACCES:
+                        raise
+                    time.sleep(0.02)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
 
 
 def new_manifest(name: str) -> dict:
@@ -174,7 +188,9 @@ def project_paths(root: Path, name: str, create: bool = True) -> ProjectPaths:
     if create:
         p.ensure()
         if not p.manifest.exists():
-            write_manifest(p.manifest, new_manifest(slug))
+            with manifest_lock(p.manifest):
+                if not p.manifest.exists():
+                    write_manifest(p.manifest, new_manifest(slug))
     return p
 
 
@@ -194,6 +210,10 @@ def find_project(root: Path, name: str) -> ProjectPaths | None:
     return None
 
 
+def legacy_spec_files(pp: ProjectPaths) -> list[Path]:
+    return sorted(p for p in pp.specs.glob("*.md") if p.name.lower() != "audit-summary.md" and p.is_file())
+
+
 def count_specs(pp: ProjectPaths) -> int:
     """Published specs in clean/specs: entries of specs.json, else the Markdown files."""
     idx = pp.specs / "specs.json"
@@ -205,7 +225,7 @@ def count_specs(pp: ProjectPaths) -> int:
                 return len(items)
         except ValueError:
             pass
-    return len(list(pp.specs.glob("*.md"))) if pp.specs.is_dir() else 0
+    return len(legacy_spec_files(pp))
 
 
 @dataclass(frozen=True)
@@ -290,10 +310,10 @@ def _merge_json(path: Path, patch: dict) -> None:
     if path.exists():
         try:
             cur = json5.loads(path.read_text("utf-8-sig"))
-        except ValueError:
-            cur = {}
+        except ValueError as e:
+            raise ValueError(f"invalid JSON: {e}; repair the file and retry") from e
         if not isinstance(cur, dict):
-            cur = {}
+            raise ValueError("expected a JSON object; repair the file and retry")
     for k, v in patch.items():
         if isinstance(v, dict) and isinstance(cur.get(k), dict):
             for k2, v2 in v.items():
@@ -362,7 +382,11 @@ CODEX_MARK = "# airlock: keep the clean session out of dirty data."
 
 
 def _toml_key(p: Path) -> str:
-    return '"' + str(p.resolve()).replace("\\", "/") + '"'
+    return _toml_quote(p.resolve().as_posix())
+
+
+def _toml_quote(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
 
 
 def _codex_toml(pp: ProjectPaths, deny_dirs: list[Path], deny_files: list[Path]) -> str:
@@ -379,7 +403,10 @@ def _codex_toml(pp: ProjectPaths, deny_dirs: list[Path], deny_files: list[Path])
 
 
 CODEX_TRUST_MARK = "# airlock: Codex applies the clean folder's .codex/config.toml only when the folder is trusted."
-_CODEX_HDR = re.compile(r"""^\s*\[\s*projects\s*\.\s*(['"])(.*)\1\s*\]\s*(#.*)?$""")
+_CODEX_TRUST_VALUE = re.compile(
+    r"""^(\s*(?:trust_level|'trust_level'|"trust_level")\s*=\s*)"""
+    r"""(?:"(?:\\.|[^"\\])*"|'[^']*'|[^#\s]+)([ \t]*(?:#[^\r\n]*)?)(\r?\n)?$"""
+)
 
 
 def codex_user_config() -> Path | None:
@@ -392,56 +419,93 @@ def _codex_norm(p: str | Path) -> str:
     return str(p).replace("/", "\\").lower().rstrip("\\")
 
 
+def _codex_project(config: dict, key: str) -> str | None:
+    projects = config.get("projects")
+    if isinstance(projects, dict):
+        return next((p for p in projects if _codex_norm(p) == key), None)
+    return None
+
+
 def codex_trusted(clean: Path) -> bool | None:
     """Does the user's Codex config trust exactly ``clean``? None: no Codex home to ask."""
     cfg = codex_user_config()
     if cfg is None:
         return None
-    want = _codex_norm(clean.resolve())
-    inside = False
-    if cfg.is_file():
-        for line in cfg.read_text("utf-8-sig").splitlines():
-            m = _CODEX_HDR.match(line)
-            if m:
-                inside = _codex_norm(m.group(2)) == want
-            elif line.lstrip().startswith("["):
-                inside = False
-            elif inside and re.match(r"""\s*trust_level\s*=\s*["']trusted["']""", line):
-                return True
-    return False
+    try:
+        config = tomllib.loads(cfg.read_text("utf-8-sig"))
+        key = _codex_project(config, _codex_norm(clean.resolve()))
+        project = config["projects"][key] if key is not None else None
+        return isinstance(project, dict) and project.get("trust_level") == "trusted"
+    except (OSError, ValueError):
+        return False
 
 
 def ensure_codex_trust(clean: Path) -> str | None:
     """Make the user's Codex config trust the clean folder (Codex ignores a project ``.codex/config.toml``
-    in an untrusted folder, so the deny profile would not apply). Adds one ``[projects.'<path>']`` table
+    in an untrusted folder, so the deny profile would not apply). Adds one project table
     or sets ``trust_level`` in the existing one; all other bytes stay. Returns the config path when it
     wrote, else None (already trusted, or Codex is not installed)."""
     cfg = codex_user_config()
-    if cfg is None or codex_trusted(clean):
+    if cfg is None:
         return None
     key = _codex_norm(clean.resolve())
-    text = cfg.read_bytes().decode("utf-8-sig") if cfg.is_file() else ""
+    contents = cfg.read_bytes() if cfg.exists() else b""
+    try:
+        text = contents.decode("utf-8-sig")
+        # Compare float literals as strings so an unrelated NaN compares equal after editing.
+        expected = tomllib.loads(text, parse_float=str)
+    except ValueError as e:
+        raise ValueError(f"invalid TOML in {cfg}: {e}; repair the file and retry") from e
+    project_key = _codex_project(expected, key)
+    projects = expected.setdefault("projects", {})
+    project = projects.setdefault(project_key if project_key is not None else key, {}) if isinstance(projects, dict) else None
+    if not isinstance(project, dict):
+        raise ValueError(f"expected a TOML project table in {cfg}; repair the file and retry")
+    if project.get("trust_level") == "trusted":
+        return None
+
     nl = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines(keepends=True)
-    for i, line in enumerate(lines):
-        m = _CODEX_HDR.match(line.rstrip("\r\n"))
-        if m and _codex_norm(m.group(2)) == key:
+    trusted = 'trust_level = "trusted"' + nl
+    if project_key is not None:
+        for i, line in enumerate(lines):
+            if not line.lstrip().startswith("["):
+                continue
+            try:
+                header = tomllib.loads(line)
+            except ValueError:
+                continue
+            if header != {"projects": {project_key: {}}}:
+                continue
             j = i + 1
             while j < len(lines) and not lines[j].lstrip().startswith("["):
-                if re.match(r"\s*trust_level\s*=", lines[j]):
-                    lines[j] = 'trust_level = "trusted"' + nl
+                if m := _CODEX_TRUST_VALUE.match(lines[j]):
+                    lines[j] = m[1] + '"trusted"' + m[2] + (m[3] or "")
                     break
                 j += 1
             else:
-                lines.insert(i + 1, 'trust_level = "trusted"' + nl)
+                if not line.endswith("\n"):
+                    lines[i] += nl
+                lines.insert(i + 1, trusted)
             break
+        else:
+            raise ValueError(f"could not locate the TOML project table in {cfg}; set trust_level manually")
     else:
         if lines and not lines[-1].endswith("\n"):
             lines[-1] += nl
         if lines:
             lines.append(nl)
-        lines += [CODEX_TRUST_MARK + nl, f"[projects.'{key}']" + nl, 'trust_level = "trusted"' + nl]
-    cfg.write_bytes("".join(lines).encode("utf-8"))
+        quoted = f"'{key}'" if "'" not in key and not re.search(r"[\x00-\x1f\x7f]", key) else _toml_quote(key)
+        lines += [CODEX_TRUST_MARK + nl, f"[projects.{quoted}]" + nl, trusted]
+    project["trust_level"] = "trusted"
+    updated = "".join(lines)
+    try:
+        if tomllib.loads(updated, parse_float=str) != expected:
+            raise ValueError("the edit would change other settings")
+    except ValueError as e:
+        raise ValueError(f"could not update TOML safely in {cfg}: {e}; set trust_level manually") from e
+    bom = "\ufeff" if contents.startswith(b"\xef\xbb\xbf") else ""
+    cfg.write_bytes((bom + updated).encode("utf-8"))
     return str(cfg)
 
 
@@ -461,15 +525,21 @@ def write_clean_deny_rules(pp: ProjectPaths, deny_dirs: Iterable[Path] = (),
     pp.dirty.mkdir(parents=True, exist_ok=True)
     out = []
     for f, patch in _deny_patches(pp, deny_dirs, deny_files):
-        _merge_json(f, patch)
-        out.append(str(f) if _applied(f, patch) else f"deny rules not applied: {f}")
+        try:
+            _merge_json(f, patch)
+            out.append(str(f) if _applied(f, patch) else f"deny rules not applied: {f}")
+        except (OSError, ValueError) as e:
+            out.append(f"deny rules not applied: {f}: {e}")
     f = pp.clean / ".codex" / "config.toml"
     if not f.exists() or f.read_text("utf-8-sig").startswith(CODEX_MARK):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(_codex_toml(pp, deny_dirs, deny_files), "utf-8")
         out.append(str(f))
-    if (t := ensure_codex_trust(pp.clean)):
-        out.append(t)
+    try:
+        if (t := ensure_codex_trust(pp.clean)):
+            out.append(t)
+    except (OSError, ValueError) as e:
+        out.append(f"deny rules not applied: Codex trust: {e}")
     return out
 
 

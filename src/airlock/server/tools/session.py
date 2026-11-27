@@ -27,15 +27,17 @@ OPEN_MAP_BUDGET = 1500   # tokens of the map that project_open adds
 def ensure_deny_rules(ctx: ServerContext, pp: ProjectPaths) -> None:
     """Old projects: write the deny rules again when one is missing (read back from the files)."""
     from pathlib import Path
+    from airlock import logs
     from airlock.projects import codex_trusted, deny_rules_current, write_clean_deny_rules
     try:
         src = (projectmap.load_manifest(pp).get("source") or {}).get("path")
         dirs = [ctx.config.data_dir, *([Path(src)] if src else [])]
         files = [ctx.config.source] if ctx.config.source else []
         if not deny_rules_current(pp, dirs, files) or codex_trusted(pp.clean) is False:
-            write_clean_deny_rules(pp, deny_dirs=dirs, deny_files=files)
+            for line in write_clean_deny_rules(pp, deny_dirs=dirs, deny_files=files):
+                if line.startswith("deny rules not applied"):
+                    logs.project_log(pp.logs).warning("%s", line)
     except Exception as e:  # noqa: BLE001  an extra; the session must open
-        from airlock import logs
         logs.project_log(pp.logs).warning("deny rules for %s not refreshed: %s", pp.name, e)
 
 

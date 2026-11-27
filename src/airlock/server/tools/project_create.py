@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from airlock.projects import (
-    MANIFEST_VERSION, artifact_from_scan, new_manifest, project_paths, read_manifest,
+    MANIFEST_VERSION, artifact_from_scan, manifest_lock, new_manifest, project_paths, read_manifest,
     slugify, write_clean_deny_rules, write_manifest,
 )
 from airlock.server.context import ServerContext
@@ -88,14 +88,17 @@ def project_create(ctx: ServerContext, path: str, name: str = "", option: str = 
     root_f = next((f for f in pes if f.rel_path == scan.root_exe), None) \
         or next((f for f in pes if not f.is_dll), pes[0])
 
-    pp = project_paths(cfg.projects_root, slug, create=True)
+    try:
+        pp.root.mkdir(parents=True)
+    except FileExistsError:
+        return f"error exists: project '{slug}' already exists at {pp.root}."
+    pp.ensure()
     files = []
     for f in sorted(selected, key=lambda x: x.rel_path.lower()):
         sha = artifact_from_scan(scan.root, f.rel_path, pp)
         files.append({"path": f.rel_path, "group": f.group, "kind": f.kind, "size": f.size,
                       "code_size": f.code_size, "est_funcs": f.est_funcs, "sha256": sha,
                       "state": "queued", **({"managed": True} if f.managed else {})})
-    entry = {f["path"]: f for f in files}
     man = new_manifest(slug)
     man.update({
         "version": MANIFEST_VERSION,
@@ -107,7 +110,8 @@ def project_create(ctx: ServerContext, path: str, name: str = "", option: str = 
                              for o in scan.options]},
         "selected_option": key, "add": _csv(add), "remove": _csv(remove), "files": files,
     })
-    write_manifest(pp.manifest, man)
+    with manifest_lock(pp.manifest):
+        write_manifest(pp.manifest, man)
     cfg = ctx.config
     deny = write_clean_deny_rules(
         pp, deny_dirs=[cfg.data_dir, scan.root], deny_files=[cfg.source] if cfg.source else [])
@@ -117,9 +121,13 @@ def project_create(ctx: ServerContext, path: str, name: str = "", option: str = 
     try:
         ctx.indexer.enqueue(slug, files)
     except IndexerError as e:
-        entry[root_f.rel_path]["error"] = e.message
-        entry[root_f.rel_path]["state"] = "error"
-        write_manifest(pp.manifest, man)
+        with manifest_lock(pp.manifest):
+            man = read_manifest(pp.manifest)
+            for entry in man["files"]:
+                if entry["path"] == root_f.rel_path:
+                    entry.update(error=e.message, state="error")
+                    break
+            write_manifest(pp.manifest, man)
     try:
         states = {f["path"]: f.get("state", "queued") for f in read_manifest(pp.manifest)["files"]}
     except (OSError, ValueError, KeyError):

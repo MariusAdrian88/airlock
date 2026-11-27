@@ -154,6 +154,88 @@ def test_elicitation_on_export_approves_reviewed_specs(dctx):
     assert sp.get_spec(dctx.indexer.store("proj"), "fmt/r")["status"] == "final"
 
 
+def test_export_approval_excludes_specs_written_during_elicitation(dctx):
+    from airlock.server import registry
+    from airlock.server import specs as sp
+
+    st = dctx.indexer.store("proj")
+    pp = dctx.indexer.paths("proj")
+    dctx.config.defaults["require_spec_review"] = True
+    for topic in ("fmt/changed", "fmt/unchanged"):
+        sp.write_spec(st, roles.DIRTY, topic, "Header", "Original version.", "reviewed", [])
+
+    class EditingMcp(FakeMcp):
+        async def elicit(self, message, schema):
+            from airlock.index.store import Store
+
+            with Store(pp.index_db) as other:
+                sp.write_spec(other, roles.DIRTY, "fmt/changed", "Header", "A change.", "reviewed", [])
+                sp.write_spec(other, roles.DIRTY, "fmt/new", "Header", "A new page.", "final", [])
+            return await super().elicit(message, schema)
+
+    fake = EditingMcp()
+    assert _with(fake, lambda: registry.call(dctx, "spec_export")).startswith("published 1 specs")
+    assert [e["topic"] for e in sp.published(pp)] == ["fmt/unchanged"]
+    assert sp.get_spec(st, "fmt/changed")["status"] == "reviewed"
+    assert sp.get_spec(st, "fmt/changed", version=1)["status"] == "reviewed"
+
+
+def test_published_spec_keeps_approval_when_audit_summary_write_fails(dctx, monkeypatch):
+    from airlock.server import specs as sp
+
+    st = dctx.indexer.store("proj")
+    pp = dctx.indexer.paths("proj")
+    dctx.config.defaults["require_spec_review"] = True
+    sp.write_spec(st, roles.DIRTY, "fmt/reviewed", "Header", "A reviewed page.", "reviewed", [])
+    atomic = sp._atomic
+
+    def fail_summary(path, text):
+        if path.name == "audit-summary.md":
+            raise OSError("cannot write audit summary")
+        atomic(path, text)
+
+    monkeypatch.setattr(sp, "_atomic", fail_summary)
+    with pytest.raises(OSError, match="cannot write audit summary"):
+        _with(FakeMcp(), lambda: registry.call(dctx, "spec_export"))
+    assert [e["topic"] for e in sp.published(pp)] == ["fmt/reviewed"]
+    assert sp.get_spec(st, "fmt/reviewed")["status"] == "final"
+    assert st.db.execute("SELECT detail FROM audit WHERE tool='spec_approve'").fetchone()[0] == "fmt/reviewed v1"
+
+
+def test_review_mode_withdraws_without_approval(dctx):
+    from airlock.server import registry
+    from airlock.server import specs as sp
+
+    st = dctx.indexer.store("proj")
+    pp = dctx.indexer.paths("proj")
+    sp.write_spec(st, roles.DIRTY, "fmt/withdraw", "Header", "Original version.", "final", [])
+    registry.call(dctx, "spec_export")
+    sp.write_spec(st, roles.DIRTY, "fmt/withdraw", "Header", "Reworking the page.", "draft", [])
+    dctx.config.defaults["require_spec_review"] = True
+    assert "1 withdrawn" in registry.call(dctx, "spec_export")
+    assert sp.published(pp) == []
+    assert not (pp.specs / "fmt/withdraw.md").exists()
+
+
+def test_cli_approval_withdraws_when_no_reviewed_specs_remain(dctx, monkeypatch, capsys):
+    from airlock import config
+    from airlock.cli import main
+    from airlock.server import specs as sp
+
+    st = dctx.indexer.store("proj")
+    pp = dctx.indexer.paths("proj")
+    sp.write_spec(st, roles.DIRTY, "fmt/withdraw", "Header", "Original version.", "final", [])
+    registry.call(dctx, "spec_export")
+    sp.write_spec(st, roles.DIRTY, "fmt/withdraw", "Header", "Reworking the page.", "draft", [])
+    dctx.config.defaults["require_spec_review"] = True
+    monkeypatch.setattr(config, "load_config", lambda *_: dctx.config)
+    assert main(["spec-approve", pp.name]) == 0
+    assert (pp.specs / "fmt/withdraw.md").is_file()
+    assert main(["spec-approve", pp.name, "--yes"]) == 0
+    assert "1 withdrawn" in capsys.readouterr().out
+    assert sp.published(pp) == []
+
+
 # -- the same approval through the real SDK client, both protocol eras --------------------
 
 def _sdk_run(dctx, mode, answer, calls):

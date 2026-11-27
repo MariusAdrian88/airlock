@@ -11,7 +11,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +26,11 @@ MAX_BODY = 200_000
 MAX_TITLE = 160
 _TOPIC = re.compile(r"^[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*$")
 _RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+_GENERATED = ("specs.json", "audit-summary.md")
+
+
+class PublishConflict(Exception):
+    """A generated file is blocked by existing filesystem contents."""
 
 
 def now() -> str:
@@ -40,10 +44,15 @@ def err(code: str, what: str, nxt: str = "") -> str:
 def check_topic(topic: str) -> str | None:
     t = topic.strip()
     if (not t or len(t) > 120 or not _TOPIC.match(t)
+            or _reserved_path(t)
             or any(seg.split(".")[0] in _RESERVED or seg.endswith(".") for seg in t.split("/"))):
         return err("bad_topic", f"'{topic}' is not a valid topic",
                    "topics are lowercase path segments, e.g. file-format/document/record-header")
     return None
+
+
+def _reserved_path(topic: str) -> bool:
+    return f"{topic}.md".split("/", 1)[0] in _GENERATED
 
 
 # -- sources ---------------------------------------------------------------------------
@@ -243,7 +252,7 @@ def approve(st: Store, prefix: str = "", dry_run: bool = False) -> list[dict]:
     ranges, image = image_ranges(st), image_bytes(st)
     out = []
     for c in latest(st, prefix):
-        if c["status"] != "reviewed":
+        if c["status"] != "reviewed" or _reserved_path(c["topic"]):
             continue
         full = get_spec(st, c["topic"], version=c["version"])
         assert full is not None
@@ -265,39 +274,104 @@ def record_approval(st: Store, full: dict, via: str = "") -> None:
 
 def unpublished_final(st: Store, pp: ProjectPaths, prefix: str = "") -> list[dict]:
     """Latest specs (with body) that are final but not published at that version."""
-    pub = {e["topic"]: e.get("version") for e in published(pp)}
+    pub = {e["topic"]: e for e in published(pp)}
+    ranges, image = image_ranges(st), image_bytes(st)
     out = []
     for c in latest(st, prefix):
-        if c["status"] == "final" and pub.get(c["topic"]) != c["version"]:
-            full = get_spec(st, c["topic"], version=c["version"])
-            if full is not None:
-                out.append(full)
+        if c["status"] != "final" or _reserved_path(c["topic"]):
+            continue
+        full = get_spec(st, c["topic"], version=c["version"])
+        if (full is not None and not _matches_published(pp, full, pub.get(c["topic"]))
+                and not (specfilter.check(full["title"], ranges, image)
+                         or specfilter.check(full["body"], ranges, image))):
+            out.append(full)
     return out
 
 
-def publish(st: Store, pp: ProjectPaths, role: str, prefix: str) -> tuple[list[dict], int, int, list[str]]:
+def _matches_published(pp: ProjectPaths, full: dict, entry: dict | None) -> bool:
+    rel = f"{full['topic']}.md"
+    if (entry is None or entry.get("version") != full["version"] or entry.get("file", rel) != rel
+            or entry.get("title") != full["title"] or entry.get("status") != "final"):
+        return False
+    try:
+        return (pp.specs / rel).read_text("utf-8") == render_file(full)
+    except (OSError, ValueError):
+        return False
+
+
+def _approve_publication(st: Store, prefix: str, approved: list[dict]) -> list[dict]:
+    accepted = {s["id"]: s for s in approved}
+    confirmed = []
+    with st.db:
+        st.db.execute("BEGIN IMMEDIATE")
+        ranges, image = image_ranges(st), image_bytes(st)
+        for c in latest(st, prefix):
+            if c["id"] not in accepted or c["status"] not in ("reviewed", "final"):
+                continue
+            full = get_spec(st, sid=c["id"])
+            if full is None or full != accepted[c["id"]] or _reserved_path(full["topic"]):
+                continue
+            if specfilter.check(full["title"], ranges, image) or specfilter.check(full["body"], ranges, image):
+                continue
+            if full["status"] == "reviewed":
+                ts = now()
+                st.db.execute("UPDATE spec SET status='final', updated_at=? WHERE id=?", (ts, full["id"]))
+                full.update(status="final", updated_at=ts)
+            record_approval(st, full)
+            confirmed.append(full)
+    return confirmed
+
+
+def publish(st: Store, pp: ProjectPaths, role: str, prefix: str,
+            approved: list[dict] | None = None) -> tuple[list[dict], int, int, list[str]]:
     """Write the final latest specs under ``prefix`` to clean\\specs.
 
     Returns (published, skipped_not_final, withdrawn, refused_topics). Specs under the prefix that are
     no longer final are withdrawn (file and index entry removed). The filter runs again here, so a row
     stored before a filter fix cannot pass: a failing spec is refused and, if published earlier,
-    withdrawn. Provenance, addresses and notes never leave the index."""
+    withdrawn. When a review is required, ``approved`` holds the exact rows the person saw.
+    Provenance, addresses and notes never leave the index."""
+    with st.priority():
+        # Commit the exact approvals before installing any files, even if an export fails partway.
+        if approved:
+            approved = _approve_publication(st, prefix, approved)
+        with st.db:
+            # Recheck the latest rows under the lock held through filesystem updates.
+            st.db.execute("BEGIN IMMEDIATE")
+            return _publish(st, pp, role, prefix, approved)
+
+
+def _publish(st: Store, pp: ProjectPaths, role: str, prefix: str,
+             approved: list[dict] | None) -> tuple[list[dict], int, int, list[str]]:
+    for name in _GENERATED:
+        path = pp.specs / name
+        if path.is_dir():
+            raise PublishConflict(f"'{path}' is a directory blocking a generated file, move or rename it and retry")
     cur = latest(st, prefix)
+    have = published(pp)
+    old = {e["topic"]: e for e in have if e["topic"].startswith(prefix) or _reserved_path(e["topic"])}
+    keep = [e for e in have if e["topic"] not in old]
+    accepted = {s["id"]: s for s in approved or []}
     final = []
     refused: list[str] = []
     ranges, image = image_ranges(st), image_bytes(st)
     for c in cur:
-        if c["status"] == "final":
-            full = get_spec(st, c["topic"], version=c["version"])
-            assert full is not None
-            if specfilter.check(full["title"], ranges, image) or specfilter.check(full["body"], ranges, image):
-                refused.append(c["topic"])
-                continue
-            final.append(full)
-    skipped = len(cur) - len(final) - len(refused)
-    have = published(pp)
-    keep = [e for e in have if not e["topic"].startswith(prefix)]
-    old = {e["topic"]: e for e in have if e["topic"].startswith(prefix)}
+        if _reserved_path(c["topic"]):
+            refused.append(c["topic"])
+            continue
+        if c["status"] != "final":
+            continue
+        full = get_spec(st, sid=c["id"])
+        assert full is not None
+        if specfilter.check(full["title"], ranges, image) or specfilter.check(full["body"], ranges, image):
+            refused.append(c["topic"])
+            continue
+        if approved is not None and full != accepted.get(c["id"]):
+            if _matches_published(pp, full, old.get(c["topic"])):
+                keep.append(old.pop(c["topic"]))
+            continue
+        final.append(full)
+    skipped = len(cur) - len(final) - len(refused) - sum(e["topic"].startswith(prefix) for e in keep)
     new_topics = {s["topic"] for s in final}
     pp.specs.mkdir(parents=True, exist_ok=True)
     entries = list(keep)
@@ -308,30 +382,34 @@ def publish(st: Store, pp: ProjectPaths, role: str, prefix: str) -> tuple[list[d
                         "status": s["status"], "file": rel})
     gone = [e for t, e in old.items() if t not in new_topics]
     for e in gone:
-        _remove(pp, str(e.get("file") or f"{e['topic']}.md"))
+        rel = str(e.get("file") or f"{e['topic']}.md")
+        if not _reserved_path(e["topic"]) and rel not in _GENERATED:
+            _remove(pp, rel)
     entries.sort(key=lambda e: e["topic"])
     _atomic(pp.specs / "specs.json", json.dumps({"specs": entries}, indent=1, ensure_ascii=False) + "\n")
-    with st.db:
-        for s in final:
-            audit(st, role, "spec_export", f"{s['topic']}\n{s['body']}", "published",
-                  f"{s['topic']} v{s['version']}")
-        audit(st, role, "spec_export", prefix, "ok",
-              f"published {len(final)} withdrawn {len(gone)} skipped {skipped}")
+    for s in final:
+        audit(st, role, "spec_export", f"{s['topic']}\n{s['body']}", "published",
+              f"{s['topic']} v{s['version']}")
+    audit(st, role, "spec_export", prefix, "ok",
+          f"published {len(final)} withdrawn {len(gone)} skipped {skipped}")
     _atomic(pp.specs / "audit-summary.md", audit_summary(st))
     return final, skipped, len(gone), refused
 
 
 def _remove(pp: ProjectPaths, rel: str) -> None:
     root = pp.specs.resolve()
-    p = (pp.specs / rel).resolve()
+    p = root / rel
     try:
-        p.relative_to(root)
+        resolved = p.resolve()
+        resolved.relative_to(root)
     except ValueError:
+        return
+    if p != resolved or not p.is_file():
         return
     p.unlink(missing_ok=True)
     d = p.parent
     while d != root and d.is_dir() and not any(d.iterdir()):
-        shutil.rmtree(d, ignore_errors=True)
+        d.rmdir()
         d = d.parent
 
 

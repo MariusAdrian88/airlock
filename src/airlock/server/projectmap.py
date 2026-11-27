@@ -20,7 +20,7 @@ import json5
 
 from airlock import logs
 from airlock.index.store import CODE_SQL, DN_METHOD_HI, DN_METHOD_LO, USABLE_STATES, Store
-from airlock.projects import ProjectPaths, atomic_write_text, read_manifest
+from airlock.projects import ProjectPaths, atomic_write_text, legacy_spec_files, read_manifest
 from airlock.server import clusters as cl
 from airlock.server import features as fx
 from airlock.server.selectors import fmt_addr
@@ -449,22 +449,21 @@ def render_dirty(pp: ProjectPaths, store: Store, only: tuple[str, ...] | None = 
 def published_specs(pp: ProjectPaths) -> list[dict[str, str]]:
     """Published specs as dicts topic, title, version, status (specs.json, else the .md names)."""
     idx = pp.specs / "specs.json"
-    items: list[Any] = []
+    items = None
     if idx.is_file():
         try:
             data = json5.loads(idx.read_text("utf-8-sig"))
             items = data.get("specs", []) if isinstance(data, dict) else data
         except ValueError:
-            items = []
+            pass
     out = []
-    if isinstance(items, list) and items:
+    if isinstance(items, list):
         for it in items:
             if isinstance(it, dict):
                 out.append({k: str(it.get(k, "")) for k in ("topic", "title", "version", "status")})
         return out
-    if pp.specs.is_dir():
-        for p in sorted(pp.specs.glob("*.md")):
-            out.append({"topic": p.stem, "title": "", "version": "", "status": ""})
+    for p in legacy_spec_files(pp):
+        out.append({"topic": p.stem, "title": "", "version": "", "status": ""})
     return out
 
 
