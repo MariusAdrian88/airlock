@@ -163,6 +163,8 @@ def run(config_path: Path | None, profile: str | None, fix: bool, start: bool) -
     except OSError as e:
         add(Check("FAIL", "projects root", f"{root}: {e}"))
 
+    _codex_trust_checks(cfg, fix, add)
+
     if cfg.is_clean:
         _print(checks)
         return 0 if all(c.status != "FAIL" for c in checks) else 1
@@ -295,6 +297,31 @@ def run(config_path: Path | None, profile: str | None, fix: bool, start: bool) -
 
     _print(checks)
     return 0 if all(c.status != "FAIL" for c in checks) else 1
+
+
+def _codex_trust_checks(cfg: Config, fix: bool, add) -> None:
+    """WARN per project whose clean folder has a Codex profile but is not trusted by the user's Codex
+    (Codex then ignores the profile); ``--fix`` adds the trust entry."""
+    from airlock import projects as P
+    try:
+        names = P.list_projects(cfg.projects_root)
+    except OSError:
+        return
+    for n in names:
+        pp = P.ProjectPaths(Path(cfg.projects_root) / n, n)
+        if not (pp.clean / ".codex" / "config.toml").is_file() or P.codex_trusted(pp.clean) is not False:
+            continue
+        if fix:
+            try:
+                P.ensure_codex_trust(pp.clean)
+                add(Check("FIXED", "codex trust", f"{n}: trusted {pp.clean} in {P.codex_user_config()}"))
+                continue
+            except OSError as e:
+                add(Check("WARN", "codex trust", f"{n}: could not write {P.codex_user_config()}: {e}"))
+                continue
+        add(Check("WARN", "codex trust",
+                  f"{n}: Codex ignores {pp.clean / '.codex' / 'config.toml'} (folder not trusted), the clean session can read dirty; "
+                  "run `airlock doctor --fix`"))
 
 
 def _print(checks: list[Check]) -> None:

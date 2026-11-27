@@ -221,6 +221,6 @@ the dirty role and the session chooses its role at `project_open` (then it canno
 For clean-room work, register a second server with `--profile clean` and use it in a
 **separate** session. The clean side only ever sees specifications. Start the clean session in the
 project's `clean\` folder: `project_create` put the deny rules, the `airlock guard` hook (Claude Code) and the
-Codex profile there. The hook uses the Python of the install that created the project; after you move or
+Codex profile there (plus a `trust_level = "trusted"` entry for the clean folder in your Codex config, without which Codex ignores the profile; `airlock doctor` warns when it is missing). The hook uses the Python of the install that created the project; after you move or
 reinstall airlock, open the dirty project once (it rewrites missing rules) or rerun `project_create`.
 

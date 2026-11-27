@@ -378,6 +378,73 @@ def _codex_toml(pp: ProjectPaths, deny_dirs: list[Path], deny_files: list[Path])
             + "".join(f'{_toml_key(p)} = "deny"\n' for p in denied))
 
 
+CODEX_TRUST_MARK = "# airlock: Codex applies the clean folder's .codex/config.toml only when the folder is trusted."
+_CODEX_HDR = re.compile(r"""^\s*\[\s*projects\s*\.\s*(['"])(.*)\1\s*\]\s*(#.*)?$""")
+
+
+def codex_user_config() -> Path | None:
+    """The user's Codex config (``$CODEX_HOME`` or ``~/.codex``); None when no Codex home exists."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    return home / "config.toml" if home.is_dir() else None
+
+
+def _codex_norm(p: str | Path) -> str:
+    return str(p).replace("/", "\\").lower().rstrip("\\")
+
+
+def codex_trusted(clean: Path) -> bool | None:
+    """Does the user's Codex config trust exactly ``clean``? None: no Codex home to ask."""
+    cfg = codex_user_config()
+    if cfg is None:
+        return None
+    want = _codex_norm(clean.resolve())
+    inside = False
+    if cfg.is_file():
+        for line in cfg.read_text("utf-8-sig").splitlines():
+            m = _CODEX_HDR.match(line)
+            if m:
+                inside = _codex_norm(m.group(2)) == want
+            elif line.lstrip().startswith("["):
+                inside = False
+            elif inside and re.match(r"""\s*trust_level\s*=\s*["']trusted["']""", line):
+                return True
+    return False
+
+
+def ensure_codex_trust(clean: Path) -> str | None:
+    """Make the user's Codex config trust the clean folder (Codex ignores a project ``.codex/config.toml``
+    in an untrusted folder, so the deny profile would not apply). Adds one ``[projects.'<path>']`` table
+    or sets ``trust_level`` in the existing one; all other bytes stay. Returns the config path when it
+    wrote, else None (already trusted, or Codex is not installed)."""
+    cfg = codex_user_config()
+    if cfg is None or codex_trusted(clean):
+        return None
+    key = _codex_norm(clean.resolve())
+    text = cfg.read_bytes().decode("utf-8-sig") if cfg.is_file() else ""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        m = _CODEX_HDR.match(line.rstrip("\r\n"))
+        if m and _codex_norm(m.group(2)) == key:
+            j = i + 1
+            while j < len(lines) and not lines[j].lstrip().startswith("["):
+                if re.match(r"\s*trust_level\s*=", lines[j]):
+                    lines[j] = 'trust_level = "trusted"' + nl
+                    break
+                j += 1
+            else:
+                lines.insert(i + 1, 'trust_level = "trusted"' + nl)
+            break
+    else:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += nl
+        if lines:
+            lines.append(nl)
+        lines += [CODEX_TRUST_MARK + nl, f"[projects.'{key}']" + nl, 'trust_level = "trusted"' + nl]
+    cfg.write_bytes("".join(lines).encode("utf-8"))
+    return str(cfg)
+
+
 def write_clean_deny_rules(pp: ProjectPaths, deny_dirs: Iterable[Path] = (),
                            deny_files: Iterable[Path] = ()) -> list[str]:
     """Deny rules that keep the clean agent's file tools away from dirty data, and the dirty agent's
@@ -401,6 +468,8 @@ def write_clean_deny_rules(pp: ProjectPaths, deny_dirs: Iterable[Path] = (),
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(_codex_toml(pp, deny_dirs, deny_files), "utf-8")
         out.append(str(f))
+    if (t := ensure_codex_trust(pp.clean)):
+        out.append(t)
     return out
 
 

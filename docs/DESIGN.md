@@ -1710,9 +1710,16 @@ workspace root. Run on this machine (`codex sandbox -c ...` with exactly this ta
 required, or the elevated Windows sandbox refuses to start (`requires effective :root read access`); a plain
 directory key (`"D:/x/dirty" = "deny"`) and a glob key (`"D:/x/dirty/**"`) both deny; Windows paths work with
 forward slashes and a drive letter. `extends = ":workspace"` did not replace the `:root` entry (**[verify]**,
-not used). Not verified: that Codex loads a project `.codex\config.toml` (`codex sandbox` ignored it; the
-documented project-config trust rules apply to a real session). The user's profile in `~\.codex\config.toml`
-takes the same table if the project file is not read.
+not used). **Trust (verified 2026-11-28, Codex CLI 0.172.0).** Codex applies a project `.codex\config.toml` only when the
+folder is trusted in the user's Codex config (`$CODEX_HOME\config.toml`, default `~\.codex`), as
+`[projects.'<lowercased windows path>']` with `trust_level = "trusted"`. In an untrusted folder `codex exec` read
+`dirty\` freely. `write_clean_deny_rules` therefore also adds that one entry for exactly `clean\` (never `dirty\`
+or the project root), with airlock's marker comment above it, editing the file byte for byte otherwise; an existing
+entry that is not `trusted` is set to `trusted`. No `.codex` home: nothing is written. This is the only place airlock
+writes into a user client config outside the project (DESIGN has no rule against it; the entry is what makes the
+clean profile take effect). `airlock doctor` WARNs per project whose clean folder has a Codex profile but is not
+trusted; `doctor --fix` adds the entry; `project_open` (dirty) repairs it too. `codex sandbox` ignores project
+config, so the check is `codex exec` / an interactive session in `clean\` (denied) after the trust entry.
 
 **Claude Code hook.** Source: https://code.claude.com/docs/en/hooks, checked 2026-11-27. `settings.json`:
 `hooks.PreToolUse` is a list of `{ "matcher": "A|B", "hooks": [ { "type": "command", "command": ..., "args": [...],

@@ -28,7 +28,7 @@ The list of tools is in [TOOLS.md](TOOLS.md). Errors are in [TROUBLESHOOTING.md]
 The project folder `<projects_root>\<name>\` holds `dirty\` (analysis data) and
 `clean\` (specifications and deny-rule files). `project_create` writes into `clean\` the Claude Code deny
 rules plus a `PreToolUse` hook (`airlock guard`, which also blocks Bash/PowerShell commands that mention a
-denied path), `opencode.json` and a Codex profile. The hook narrows Bash, it does not close it (DESIGN 9).
+denied path), `opencode.json` and a Codex profile (and the Codex trust entry for `clean\` in `$CODEX_HOME\config.toml`). The hook narrows Bash, it does not close it (DESIGN 9).
 With config `require_spec_review`, final specs need the user: the client prompt (elicitation) when the client
 supports it, else `airlock spec-approve <project> --yes`. `airlock guard` is the hook command; it is not run by hand.
 

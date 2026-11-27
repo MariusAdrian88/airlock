@@ -66,3 +66,9 @@ def xbin_dir(request: pytest.FixtureRequest) -> str:
     if not path:
         pytest.skip("needs --xbin=<folder with an exe and a DLL it imports>")
     return path
+
+
+@pytest.fixture(autouse=True)
+def _isolated_codex_home(tmp_path_factory, monkeypatch):
+    """Never let a test write into the user's real Codex config (project trust entries)."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path_factory.mktemp("codex_home_unused") / "none"))

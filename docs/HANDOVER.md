@@ -17,7 +17,7 @@ Done 2026-11-27:
   functions.
 - Clean room: `airlock guard` PreToolUse hook written into `clean\.claude\settings.json` (narrows Bash, cannot close
   it; fails closed on bad input; an airlock entry is replaced in place on a dirty `project_open`); Codex profile
-  verified with `codex sandbox` (needs `":root" = "read"`; project `.codex\config.toml` loading not verified); spec
+  verified with `codex sandbox` (needs `":root" = "read"`; project config loading needs the trust entry, see "Codex trust for the clean folder"); spec
   approval by MCP elicitation (`server/elicit.py`).
 - Spec quality: one clean-room reconstruction run on Tile Studio 2.55, the `.tsp` project format plus the raw map
   export (3 separate agents: dirty specs from the binary only, clean Python reimplementation from the 7 exported
@@ -1229,3 +1229,20 @@ The two open items of "Recon fixes (Delphi)" (Tile Studio 2.55; before/after on 
   nested procedure called with different parents stays `void *`; variables the parent never had (no stack variable
   at an accessed offset) print `field_0x..`; a retype of a parent local re-types the field (refresh), a user-created
   stack variable is picked up on the next rename/refresh only; `SetLength` with 2+ dimensions and `@LStrCat3` as before.
+
+## Codex trust for the clean folder
+
+- **Problem (verified, Codex CLI 0.172.0, Windows).** Codex loads a project `.codex\config.toml` only if the folder is
+  trusted in `$CODEX_HOME\config.toml` (`[projects.'<lowercased path>']`, `trust_level = "trusted"`). Untrusted
+  (or a "no" in the interactive prompt, or any `codex exec`): the clean session could read `dirty\`.
+- **Change.** `projects.ensure_codex_trust(clean)` (called by `write_clean_deny_rules`, so by `project_create` and the
+  dirty `project_open` repair via `codex_trusted`) adds the entry for exactly `clean\` with a marker comment; other
+  bytes and line endings kept; an existing non-trusted entry is set to trusted; no Codex home = nothing written.
+  `airlock doctor` warns per project (`codex trust`), `--fix` writes it. Design choice: done at write time (the design
+  has no rule against it and the deny profile is useless without it), doctor as the check/repair path.
+- **Tests.** `tests/test_codex_trust.py`; `tests/conftest.py` points `CODEX_HOME` at a missing temp folder for every
+  test so no test touches the real Codex config.
+- **Real check.** Scratch copy of a project + temp `CODEX_HOME` (copied config, temp auth): `codex sandbox powershell`
+  read of `dirty\PROJECT.md` -> `Access is denied`, `Get-ChildItem specs` works; `codex exec` in `clean\` refused to
+  read it ("permission profile denies reads from dirty"). Auth copy deleted.
+- **Next.** Existing projects get the entry on the next dirty `project_open` or `airlock doctor --fix`.
