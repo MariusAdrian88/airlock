@@ -252,6 +252,43 @@ def test_compiler_version_selects_the_knowledge_base(tmp_path):
     assert idr.compiler_version(Image.from_pe(path)) is None
 
 
+def test_system_database_of_another_year_names_what_the_best_full_one_misses(tmp_path):
+    """Recon fix 2: Delphi 2006/2007 code has no knowledge base of its own; kb2009 matches most functions
+    (VCL) but its System unit is another compiler's, syskb7 matches the string helpers exactly."""
+    a, b, c = body(50), body(51), body(52)
+    build_kb(tmp_path / "kb2009.bin", ["System"], [(0, "OnlyA", a, masks(len(a))), (0, "@UStrOther", c, masks(len(c)))])
+    build_kb(tmp_path / "syskb7.bin", ["system"], [(0, "@LStrAsg", b, masks(len(b))),
+                                                  (0, "@LStrOther", c, masks(len(c)))])
+    path, at = make_image(tmp_path, {"a": relocated(a, 1, 2), "b": relocated(b, 3, 4), "c": relocated(c, 5, 6)})
+    img = Image.from_pe(path)
+    funcs = [(va, None) for va in at.values()]
+    label, hits, notes = idr._pick(idr.kb_files(tmp_path, 4), img, funcs)
+    assert label == "kb2009"
+    assert hits[at["a"]] == ["System.OnlyA"]
+    assert hits[at["b"]] == ["System.@LStrAsg"]                    # only the system database knows it, unit spelled System
+    assert hits[at["c"]] == ["System.@LStrOther"]                  # both match: the system database goes first
+    assert any("syskb7 first" in n for n in notes)
+
+
+def test_tiny_rules_name_length_and_the_dynarray_thunk(tmp_path):
+    length = bytes.fromhex("85c07403 8b40fc c3".replace(" ", ""))
+    real = body(60)
+    base = 0x401000                                                # slots: len, real, thunk, other (64 bytes apart)
+
+    def thunk(target: int, slot: int) -> bytes:
+        rel = target - (base + 64 * slot + 10)
+        return bytes.fromhex("54830424 04 e8".replace(" ", "")) + struct.pack("<i", rel) + bytes([0xC3])
+
+    path, at = make_image(tmp_path, {"len": length, "real": real, "thunk": thunk(base + 64, 2),
+                                     "other": thunk(base, 3)})
+    img = Image.from_pe(path)
+    funcs = [(va, None) for va in at.values()]
+    got = idr.tiny_rules(img, funcs, {at["real"]: ["System.DynArraySetLength"]})
+    assert got[at["len"]] == ["System.@LStrLen", "System.@DynArrayLength"]
+    assert got[at["thunk"]] == ["System.@DynArraySetLength"]
+    assert at["other"] not in got and at["real"] not in got        # a thunk to something else is no SetLength
+    assert at["thunk"] not in idr.tiny_rules(img, funcs, {})       # the target must be named first
+
 # ── storage, hints, runtime ────────────────────────────────────────────────
 
 @pytest.fixture

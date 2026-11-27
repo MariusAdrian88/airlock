@@ -1105,3 +1105,39 @@ Evidence (copies of the r9dv and r9fpc projects, stored C): vc22 function 0x41e3
 - Evidence: `tests/test_guard.py` runs the real SDK in-memory `Client` in `legacy` and `auto` (2026-07-28) mode.
   Real stdio: SDK client (older era) accept/decline for spec_write and spec_export; Claude Code 2.1.332 headless
   with an `Elicitation` hook: accept -> `spec N ... final`, decline -> `needs_approval`, hook input logged.
+
+## Recon fixes (Delphi)
+
+Items 1 and 2 of "Fixes from the reconstruction run" (Tile Studio 2.55, a Delphi 2006/2007-era ANSI program).
+
+- **Cause 2 (names).** The 5 sources were not at fault for the binary's age. `idr._pick_idr` chose ONE knowledge
+  base by match count: `kb2009` (1045 functions, all VCL) beat `syskb7` (223). `kb2009`'s System unit is Unicode-era
+  code, so `@LStrAsg`, `@LStrCopy`, `@LStrDelete`, `@LStrCmp`, `DynArraySetLength` do not match it (and
+  `@LStrFromPChar` got the name `@UStrFromPChar`). `syskb7` matches them byte for byte. Two routines are too short for
+  any signature (under `MIN_FIXED` unmasked bytes): `@LStrLen` (8 bytes) and the `@DynArraySetLength` thunk
+  (`PUSH ESP; ADD [ESP],4; CALL; RET`, 11 bytes with a masked operand).
+- **Change 2.** `_pick_idr` also runs the best system-unit database (`syskb*`) first and lets it override the full
+  one; `tiny_rules` names the two short routines by exact code (the thunk only when its target is named
+  `DynArraySetLength`); `syskb7`'s unit `system` is spelled `System`. `IDR_VERSION` 13 -> 14.
+- **Cause 1 (arguments).** Not missing names: names are hints only and Ghidra never saw them. `pascalconv` already
+  gives register parameters. Three shapes stayed wrong: the `@DynArraySetLength` thunk takes the new length pushed
+  by the caller (lost); `@LStrCmp` and kin return in the flags (`call; jnz`), so the compare read stale flags; a
+  nested procedure gets the parent's EBP as last stack argument (`param_4 + -0x14c`) and the register parameters
+  EAX/EDX/ECX that `pascalconv` adds for any function with a stack argument.
+- **Change 1.** New worker pass `ghidra_ops/delphirtl.py`, run at the end of `delphistr.apply_delphi_strings`
+  (Delphi, not FPC; shape rules, no names needed): the thunk gets `(arr EAX, typeinfo EDX, dims ECX, len1 stack)`
+  and varargs; a routine whose calls are >=90% (>=3 calls) directly followed by a conditional jump or `SETcc`
+  returns `bool` in `ZF`; a function whose calls push EBP (or the caller's own `[EBP+8]` link, once the caller is
+  nested) as last push gets that parameter named `parent_frame`, loses register parameters it never reads, and a plate
+  comment. `delphistr.VERSION` 8, `COLLECTOR_VERSION` 14 (13 added to `STRINGS_ONLY_FROM`: opening an older project
+  reruns the string pass only; measured 1 min on Tile Studio).
+- **Evidence (copy of the recon project).** IDR names 1045 -> 1175 of 4485 unnamed; the six helpers
+  (`LStrAsg`, `Delete`, `Copy`, `Length`, `LStrCmp`, `DynArraySetLength`) are named. `0x4093b4`:
+  `FUN_00406004(&DAT_004ca788,&DAT_00408ad0,1)` -> `System.@DynArraySetLength(&..,&..,1,1)`; `0x421d2c`: compare
+  lost -> `bVar3 = System.@LStrCmp(..); if (bVar3) break;`; 105 nested procedures, all read `[EBP+8]`;
+  `tsp_read_i32(a,b,c,parent)` -> `tsp_read_i32(&stack0xfffffffc)`. `tsp_load`: 695 -> 579 lines, `extraout_` 140 -> 34.
+  Test: `tests/realdata/test_rd_tilestudio.py::test_delphi_rtl_helpers_*`.
+- **Open.** Ordering compares (`jl`/`jb` after `LStrCmp`) read only ZF; `SetLength` with 2+ dimensions relies on the
+  varargs flag (no such call in Tile Studio, not seen working); nested procedures are marked, not renamed or linked to
+  the parent's locals (`parent_frame + -0x14c` stays); `@LStrCat3` of Delphi 2007 (48 bytes) is still unnamed (no
+  database for that compiler); the other flag routines (`PStrCmp`, `WStrCmp`) were below 3 calls here.

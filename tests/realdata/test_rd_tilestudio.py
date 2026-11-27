@@ -52,3 +52,23 @@ def test_on_demand_at_a_string_gives_the_string_line_and_no_function(target_worl
     out = core.function(ctx, f"0x{STRING_IN_WRITER:08x}")
     assert out.startswith(f'error not_found: no function at 0x{STRING_IN_WRITER:08x}; it is the string "[Settings]"'), out
     assert st.function_at(bid, STRING_IN_WRITER) is None
+
+
+def test_delphi_rtl_helpers_are_named_and_their_calls_show_the_arguments(target_world):
+    """Recon fixes 1 and 2 (the binary is Delphi 2006/2007 code, no knowledge base of its own): the System
+    helpers have names (``syskb7`` first), ``SetLength`` of a dynamic array shows the length the caller pushes,
+    a string compare returns its flags as a bool, a nested procedure names its frame link."""
+    from airlock.server import idr
+    ctx, _, _ = target_world
+    st, bid = _store(ctx)
+    names = idr.hits(st, bid)                   # display names come from these (libnames relabels at the tool layer)
+    for addr, name in ((0x404e30, "System.@LStrAsg"), (0x4052fc, "System.@LStrCopy"), (0x40533c, "System.@LStrDelete"),
+                       (0x4051e8, "System.@LStrCmp"), (0x406004, "System.@DynArraySetLength")):
+        assert names.get(addr) == name, (hex(addr), names.get(addr))
+    assert names[0x40509c].startswith("System.@LStrLen")
+    setlen = core.function(ctx, "0x004093b4")                       # two `SetLength(x, 1)` of a dynamic array
+    assert re.search(r"FUN_00406004\(&\w+,&\w+,1,1\)", setlen), setlen
+    cmp_ = core.function(ctx, "0x00421d2c")                         # `if S = Name`: LStrCmp, then JZ
+    assert re.search(r"bVar\d = FUN_004051e8\(", cmp_) and re.search(r"if \(bVar\d\) break;", cmp_), cmp_
+    nested = core.function(ctx, "0x004ae4e4")                       # tsp_read_i32, nested in the loader
+    assert "parent_frame" in nested and "param_4" not in nested, nested

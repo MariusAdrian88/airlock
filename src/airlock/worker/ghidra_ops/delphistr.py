@@ -55,7 +55,7 @@ MAX_SLOTS = 8192          # stubs per program, all kinds
 MAX_STUB_PIECES = 255     # the count of a concatenation call is a byte
 MAX_VCALL_STUBS = 4096    # stubs for indirect calls of x86 Pascal code (virtual and interface methods)
 VCALL_WINDOW = 12         # instructions searched backwards for the register arguments of such a call
-VERSION = 7              # of the pass; stored in the program (options "airlock", delphi_strings)
+VERSION = 8              # of the pass (8: delphirtl rules for Delphi x86); stored in the program (options "airlock", delphi_strings)
 
 # codePage(2) elemSize(2)=1|2 refCnt(4)=-1: the 8 bytes that end 4 bytes before the characters
 _STRREC = re.compile(rb"(?s)..[\x01\x02]\x00\xff\xff\xff\xff")
@@ -1095,5 +1095,9 @@ def apply_delphi_strings(program: Any, monitor: Any = None) -> dict[str, int]:
         from . import pascalconv
         out.update(pascalconv.apply_register_prototypes(
             program, lambda fn: str(fn.getComment() or "").startswith(STUB_TAG), monitor))
+        if not fpc:
+            from . import delphirtl
+            out.update(delphirtl.apply_delphi_rtl(
+                program, lambda fn: str(fn.getComment() or "").startswith(STUB_TAG), monitor))
     program.getOptions("airlock").setInt("delphi_strings", VERSION)
     return out

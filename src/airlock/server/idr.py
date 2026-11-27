@@ -40,7 +40,7 @@ from airlock.server.cpp import Image
 
 log = logging.getLogger("airlock")
 
-IDR_VERSION = 13              # 13: Free Pascal look-alike names are chosen by class table and evidence; 12: Free Pascal databases keep every LCL / RTL routine (ShowMessage); 11: short Delphi sigdb matches need a long match of their unit; 10: Free Pascal databases; bump when matching or storage changes: projects recompute on open
+IDR_VERSION = 14              # 14: a system-unit knowledge base of another year names what the best full one misses (D2006/2007 code against kb2009), tiny RTL routines by byte rule (LStrLen, @DynArraySetLength); 13: Free Pascal look-alike names are chosen by class table and evidence; 12: Free Pascal databases keep every LCL / RTL routine (ShowMessage); 11: short Delphi sigdb matches need a long match of their unit; 10: Free Pascal databases; bump when matching or storage changes: projects recompute on open
 VERSION_META = "idr_version"         # ``idr_version:<binary id>`` = ``IDR_VERSION:kb signature:candidates``
 HITS_META = "idr_hits"               # ``idr_hits:<binary id>`` = lines ``<hex address>\t<names>``
 INFO_META = "idr_info"               # ``idr_info:<binary id>`` = one line for humans
@@ -65,6 +65,40 @@ _KB_NAME = re.compile(r"^(sys)?kb(\d+)\.bin$", re.IGNORECASE)
 _UNNAMED = re.compile(r"^(?:thunk_)?FUN_[0-9a-fA-F]+$")
 _SIGNATURE = b"IDR Knowledge Base File"
 _OLD_SIGNATURE = b"IDD Knowledge Base File"
+
+
+# -- byte rules for the few central routines too short to carry a signature -----------------------------------
+
+TINY_RULES = (
+    # ``test eax, eax; je +3; mov eax, [eax-4]; ret``: Length of a long string or a dynamic array (8 bytes:
+    # under MIN_FIXED, so no knowledge base can match it)
+    (bytes.fromhex("85c07403 8b40fc c3".replace(" ", "")), ("System.@LStrLen", "System.@DynArrayLength")),
+)
+DYNARR_THUNK = bytes.fromhex("54830424 04 e8".replace(" ", ""))     # push esp; add dword [esp], 4; call rel32; ret
+
+
+def tiny_rules(img: Image, funcs: list[tuple[int, int | None]], hits: dict[int, list[str]]
+               ) -> dict[int, list[str]]:
+    """Names for unnamed functions by exact code: the length helper (``TINY_RULES``) and the ``@DynArraySetLength``
+    thunk of Delphi 2007 and older, whose call target is a function already named ``DynArraySetLength``. The
+    thunk is 11 bytes with a masked call operand, so it is under MIN_FIXED as well. 32-bit code only."""
+    out: dict[int, list[str]] = {}
+    if img.psize != 4:
+        return out
+    for entry, size in funcs:
+        if entry in hits or (size is not None and size > len(DYNARR_THUNK) + 5):
+            continue
+        code = img.read(entry, 11)
+        if code is None:
+            continue
+        for pat, names in TINY_RULES:
+            if code[:len(pat)] == pat and (size is None or size <= len(pat) + 1):
+                out[entry] = list(names)
+        if entry not in out and len(code) == 11 and code[:6] == DYNARR_THUNK and code[10] == 0xC3:
+            tgt = (entry + 10 + int.from_bytes(code[6:10], "little", signed=True)) & 0xFFFFFFFF
+            if any(n.rsplit(".", 1)[-1] == "DynArraySetLength" for n in hits.get(tgt, ())):
+                out[entry] = ["System.@DynArraySetLength"]
+    return out
 
 
 class KbError(ValueError):
@@ -320,6 +354,8 @@ def _parse(d: memoryview, label: str) -> Kb:
         if dump_type != 0x43 or dsz == 0 or p + 2 * dsz > off + size:
             continue
         unit = modules.get(mod, "")
+        if unit == "system":                      # ``syskb7`` spells the unit in lower case, the other files ``System``
+            unit = "System"
         kb.add(f"{unit}.{name}" if unit else name, bytes(d[p:p + dsz]), bytes(d[p + dsz:p + 2 * dsz]))
     kb.finish()
     return kb
@@ -712,6 +748,11 @@ def _pick(files: list[KbFile], img: Image, funcs: list[tuple[int, int | None]],
                 hits.setdefault(entry, names)
         elif f is not None and not labels:
             labels.append(f.label)
+    if funcs and img.psize == 4:
+        tiny = tiny_rules(img, funcs, hits)
+        if tiny:
+            hits.update(tiny)
+            notes.append(f"rules {len(tiny)}")
     return "+".join(labels), hits, notes
 
 
@@ -755,6 +796,7 @@ def _pick_idr(files: list[KbFile], img: Image, funcs: list[tuple[int, int | None
     step = max(1, len(pool) // SAMPLE)
     sample = pool[::step]
     best: tuple[KbFile, Kb, int] | None = None
+    best_sys: tuple[KbFile, Kb, int] | None = None     # the system-unit database that matches most
     notes: list[str] = note0
     for f in files:
         try:
@@ -766,9 +808,21 @@ def _pick_idr(files: list[KbFile], img: Image, funcs: list[tuple[int, int | None
         notes.append(f"{f.label} {n}/{len(sample)}")
         if best is None or n >= best[2]:                 # a tie goes to the newer file
             best = (f, kb, n)
+        if not f.full and not f.sig and n > 0 and (best_sys is None or n >= best_sys[2]):
+            best_sys = (f, kb, n)
     if best is None:
         return None, {}, notes
-    return best[0], match_all(best[1], img, funcs), notes
+    got = match_all(best[1], img, funcs)
+    if best_sys is not None and best_sys[0] is not best[0]:
+        # The full database of the most similar year knows the VCL but its System unit is another compiler's
+        # (Delphi 2006 / 2007 code has no database of its own: ``syskb7`` names ``@LStrAsg``, ``@LStrCopy``,
+        # ``@LStrDelete``, ``@LStrCmp`` exactly, ``kb2009`` none of them and ``@UStrFromPChar`` for
+        # ``@LStrFromPChar``). The system database goes first; the full one names the rest.
+        sysgot = match_all(best_sys[1], img, funcs)
+        if sysgot:
+            notes.append(f"{best_sys[0].label} first: {len(sysgot)} system routines")
+            got = {**got, **sysgot}
+    return best[0], got, notes
 
 
 def derive(store: Store, binary: Binary, artifact: Path, kb_dir: Path | None,
