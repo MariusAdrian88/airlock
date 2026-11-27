@@ -19,11 +19,32 @@ Done 2026-11-27:
   it; fails closed on bad input; an airlock entry is replaced in place on a dirty `project_open`); Codex profile
   verified with `codex sandbox` (needs `":root" = "read"`; project `.codex\config.toml` loading not verified); spec
   approval by MCP elicitation (`server/elicit.py`).
+- Spec quality: one clean-room reconstruction run on Tile Studio 2.55, the `.tsp` project format plus the raw map
+  export (3 separate agents: dirty specs from the binary only, clean Python reimplementation from the 7 exported
+  specs only, verifier against the official 2.55 source). Spec claims: 89 of 95 correct, 3 partly, 3 wrong; all 4
+  quirks and all 7 vectors right; the source answers all 13 `undetermined` items. Clean code: parse identical to a
+  source-based reference on 8 of 8 inputs, map export 72/72 and import 216/216 byte-identical; the one real sample
+  round-trips except 1 byte (the project-info flag is written as `Chr(Byte(..))`, the spec said ASCII `0`/`1`).
+  Scores: spec accuracy 8/10, implementation 7/10. Time: dirty side about 2 h, clean side about 6 min.
 
 Next (in this order):
 - Real session check: Claude Code runs the guard hook; a client shows the elicitation prompt to the user.
-- Spec quality: one clean-room reconstruction run (dirty specs -> clean reimplementation -> differential tests) on
-  the fixed filter.
+- Fixes from the reconstruction run (friction seen by the dirty agent; the first 3 caused the spec errors):
+  1. Delphi `function`: register-passed arguments of RTL calls (`SetLength`, `Copy`, `Delete`, `Pos`, `LStrCmp`,
+     `Chr`) are lost; nested procedures show as `FUN_` with a fake frame parameter.
+  2. Core RTL string helpers stay unnamed (assign, `Delete`, `Copy`, `Length`, compare, `DynArraySetLength`; one
+     has 293 callers).
+  3. `function` C view has no size cut (one handler about 12k tokens against the 2000 default).
+  4. No tool maps a form field offset (`TMainForm+0x4a0`) to its component; `delphi_forms` / `delphi_events` show no
+     property values (`SaveDialog.Filter`).
+  5. `delphi_events` handler names do not reach `callgraph`, `xrefs` and `search` (they keep `FUN_`).
+  6. `search "BlockWrite"` finds nothing while `xrefs` resolves `System.@BlockWrite`.
+  7. `overview` says the `delphi_*` set is off in the profile while the tools work.
+  8. `spec_write` code filter: false positive on a table row with "import ... from".
+  9. `record_guess` / `hexdump` refuse files outside the program folder and `dirty\work`; `record_guess` gives no
+     sign of a chunk size field that does not match the data.
+  10. One batch of 7 `spec_write` calls took over 2 min (not reproduced); `project_create` binds the session dirty
+      without a fact line.
 Test policy: one regression test per real fix; run the test files of the changed modules; the full suite only for
 merges, schema or version-key changes, shared core modules and releases (CI runs it on every push). Real-data checks:
 `pytest -q -m realdata --realdata` (3 open-source targets, about 6 min).
