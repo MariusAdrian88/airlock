@@ -1185,3 +1185,47 @@ Items 4 and 5 of "Fixes from the reconstruction run" (Tile Studio 2.55).
   the same form); `(char *)x + N` casts are not matched; a `Filter` longer than 120 characters is cut with `…`
   (the full value needs the DFM bytes; `strings` finds the literal only when the DFM stores it as ASCII text);
   collection items (`Panels`, `Columns`) show their count only.
+
+## Delphi open items: ordered compares, parent locals
+
+The two open items of "Recon fixes (Delphi)" (Tile Studio 2.55; before/after on the copy `scratchpad\ord`, a copy of the recon project).
+
+- **Cause 1 (ordered compares).** `@LStrCmp` and kin return their result in the flags. The pass gave them a `bool` in
+  `ZF`; `jl`/`jb`/`jbe`/`setg` read CF, SF and OF too and used stale values (`0x472620`, `call @PStrCmp; jbe`:
+  `if (!(bool)uVar4 && !bVar5)` with `uVar4 = 0` constant).
+- **Change 1.** Verified in Ghidra 12.1.4 on `0x472620`: a custom-storage return in the four flags (joined storage
+  `OF,SF,ZF,CF`, first register = most significant byte) with the structure `/airlock/cmpflags {bool cf, zf, sf, of}`
+  decompiles to `cVar4 = FUN_00403244(..); if (!cVar4.cf && !cVar4.zf)`; a bare 4-byte integer gave
+  `SUB41(u >> 0x18,0)` (right, unreadable), `SF`+`OF` pieces as separate bytes lost the call result. So: when any
+  call site's consumer is not an equality test (`needs_all_flags`: `JL JB JBE JG SETG ADC SBB` ...) the routine returns
+  `cmpflags`, else the bool in `ZF` as before (`if (bVar3) break;` reads best). A `ZF` routine that later shows an
+  ordering consumer is upgraded; `JECXZ`/`JCXZ` no longer count as flag consumers.
+  Lower threshold: library names (IDR / sigdb) are NOT available in the worker at that stage (Ghidra never saw
+  them), so the rule is shape based: a routine whose own code has a `RET` reached from a bare `CMP`/`TEST` through only
+  `POP/MOV/LEA/PUSH...` (`leaves_compare_flags`) needs 1 call (not 3) followed by a flag consumer. `0x403244`
+  (`@PStrCmp`, one call) now works. Tile Studio has no ordering consumer of `@LStrCmp` (65 `jz`, 80 `jnz`, 4 `setz/nz`).
+- **Cause 2 (parent locals).** `parent_frame` was `void *`; `*(int *)(parent_frame + -0x14c)` had no link to the parent.
+- **Change 2.** Chosen: a Ghidra structure of the parent's stack frame plus an offset pointer type
+  (`PointerTypedef` with `ComponentOffsetSettingsDefinition` = distance of EBP from the structure start), both in
+  `/airlock` (`frame_<entry>`, `frame_<entry>_p`), applied to the child's `parent_frame`. The decompiler prints
+  `&ADJ(parent_frame)->local_150`. Why: the type system is part of the Ghidra project (survives, same source of truth,
+  no text rewriting); a display-only label would not be seen by Ghidra, and a `parent local_14c` comment is static.
+  Renames follow: `annotate._variable_op` calls `delphirtl.refresh_frame` (rebuilds the structure in place from the
+  parent's current variables; the pointer offset depends only on the frame size, so the type is stable), and the
+  server's `rename local` also bumps the cached decompile of every function that mentions `frame_<entry>_p`
+  (`function_ids_mentioning`). The parent is the one caller that pushes EBP (callers that pass their own link
+  contribute their parent); several parents: left `void *`. Fields: the parent's stack variables (`undefined`
+  replaced by an integer of the same size: the decompiler drops undefined components); gaps stay `field_0x..`.
+- **Versions.** `delphistr.VERSION` 8 -> 9, `COLLECTOR_VERSION` 14 -> 15, 14 added to `STRINGS_ONLY_FROM` (string pass
+  rerun only on open). New pass counters `flags_wide`, `frames`.
+- **Before / after (copy).** `0x472620`: `if (!(bool)uVar4 && !bVar5)` -> `if (!cVar4.cf && !cVar4.zf)`;
+  `tsp_read_i32`: `FUN_00403154((undefined4 *)((int)parent_frame + -0x14c),..)` -> `(frame_004ae5bc_p parent_frame)`
+  and `&ADJ(parent_frame)->local_150`; after renaming `local_150` in `tsp_load`: `->bytesRead`. 105 of 106 nested
+  procedures got a frame type; 0 `field_0x` in the two checked children. Pass is idempotent (second run all zero).
+- Tests: `tests/test_delphirtl.py` (`leaves_compare_flags`, `needs_all_flags`, `frame_layout`),
+  `tests/realdata/test_rd_tilestudio.py::test_delphi_ordering_compare_returns_all_flags`,
+  `::test_delphi_nested_procedure_reads_parent_locals_by_name`.
+- **Still open.** A grandparent frame (`*(parent_frame + 8)` chain of a doubly nested procedure) is not typed; a
+  nested procedure called with different parents stays `void *`; variables the parent never had (no stack variable
+  at an accessed offset) print `field_0x..`; a retype of a parent local re-types the field (refresh), a user-created
+  stack variable is picked up on the next rename/refresh only; `SetLength` with 2+ dimensions and `@LStrCat3` as before.

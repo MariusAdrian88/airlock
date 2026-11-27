@@ -91,3 +91,27 @@ def test_form_fields_property_values_and_handler_names(target_world):
     assert st.function_at(bid, 0x004ae5bc).name.startswith("FUN_")        # no rename in a fresh index
     assert call("xrefs", "0x004ae5bc").startswith("xrefs to TMainForm.Open1Click (0x004ae5bc)")
     assert call("callgraph", "0x004ae5bc").startswith("callees of TMainForm.Open1Click (0x004ae5bc)")
+
+
+def test_delphi_ordering_compare_returns_all_flags(target_world):
+    """Open item "ordered compares": `@PStrCmp` (0x403244, one call, `JBE` after it) returns CF, ZF, SF and OF as
+    a `cmpflags`, so the `jbe` reads the compare result; `@LStrCmp` (only `jz`/`jnz` consumers) stays a bool."""
+    ctx, _, _ = target_world
+    ordered = core.function(ctx, "0x00472620")
+    assert re.search(r"\w+ = FUN_00403244\(", ordered) and re.search(r"if \(!\w+\.cf && !\w+\.zf\)", ordered), ordered
+    equal = core.function(ctx, "0x00421d2c")
+    assert re.search(r"bVar\d = FUN_004051e8\(", equal), equal
+
+
+def test_delphi_nested_procedure_reads_parent_locals_by_name(target_world):
+    """Open item "parent locals": a nested procedure's `parent_frame` points into a structure of the parent's
+    stack frame, so `parent_frame + -0x14c` shows the parent's variable; a rename of that variable follows."""
+    from airlock.server import registry
+    ctx, _, _ = target_world
+    nested = core.function(ctx, "0x004ae4e4")                       # tsp_read_i32 inside tsp_load (0x4ae5bc)
+    m = re.search(r"ADJ\(parent_frame\)->(\w+)", nested)
+    assert m and "parent_frame + -0x" not in nested and "field_0x" not in nested, nested
+    old = m.group(1)
+    done = registry.call(ctx, "rename", old, "bytesReadTest", kind="local", function="0x004ae5bc")
+    assert done.startswith("renamed"), done
+    assert "ADJ(parent_frame)->bytesReadTest" in core.function(ctx, "0x004ae4e4")      # the child follows the rename

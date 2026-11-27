@@ -227,10 +227,12 @@ def _rename_local(ctx: ServerContext, variable: str, new_name: str, function: st
         return err
     st = bd.store
     st.set_signature(fn.id, res.get("signature"), res.get("calling_conv"))
-    st.bump_versions([fn.id])
+    # nested Delphi procedures show this function's locals through its frame type (`frame_<entry>_p`)
+    ids = {fn.id} | set(st.function_ids_mentioning(bd.binary.id, f"frame_{fn.entry:08x}_p"))
+    st.bump_versions(ids)
     kind = "parameter" if res.get("is_param") else "variable"
     return (f"renamed {kind} {variable.strip()} -> {new_name} in {fn.qualified_name}; "
-            f"{_invalidated(1)}")
+            f"{_invalidated(len(ids))}")
 
 
 def _rename_label(ctx: ServerContext, target: str, new_name: str, kind: str, binary: str) -> str:

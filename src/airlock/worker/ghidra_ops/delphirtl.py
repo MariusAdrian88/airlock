@@ -27,6 +27,7 @@ from typing import Any
 THUNK_HEAD = bytes.fromhex("54830424" "04" "e8")       # PUSH ESP; ADD dword [ESP], 4; CALL rel32
 THUNK_SIZE = 11                                         # ... then RET
 MAX_SITES = 200          # calls examined per function
+MAX_BODY_INSNS = 400     # instructions of a routine scanned for its return shape
 MIN_FLAG_SITES = 3       # calls a flag routine needs
 FLAG_SHARE = 0.9         # share of the calls followed by a conditional jump
 MIN_NESTED_SITES = 1
@@ -47,13 +48,70 @@ def is_dynarr_thunk(code: bytes) -> bool:
 def flag_consumer(mnemonic: str) -> bool:
     """A conditional jump or ``SETcc`` / ``CMOVcc`` / ``ADC`` / ``SBB`` that reads flags set before it."""
     m = mnemonic.upper()
-    return (m.startswith("J") and m not in ("JMP", "JMPF")) or m.startswith(("SET", "CMOV")) or m in ("ADC", "SBB")
+    return (m.startswith("J") and m not in ("JMP", "JMPF", "JECXZ", "JCXZ")) or m.startswith(("SET", "CMOV")) or m in ("ADC", "SBB")
 
 
-def is_flag_routine(followed: list[bool]) -> bool:
-    """``followed[i]``: call ``i`` is directly followed by a flag consumer."""
+def is_flag_routine(followed: list[bool], compare_exit: bool = False) -> bool:
+    """``followed[i]``: call ``i`` is directly followed by a flag consumer. ``compare_exit``: the routine itself
+    leaves its flags from a ``CMP`` / ``TEST`` (see ``leaves_compare_flags``), which allows 1 or 2 calls."""
     n = len(followed)
-    return n >= MIN_FLAG_SITES and sum(followed) >= FLAG_SHARE * n
+    if n < (1 if compare_exit else MIN_FLAG_SITES):
+        return False
+    return sum(followed) >= FLAG_SHARE * n
+
+
+FLAG_NEUTRAL = ("POP", "MOV", "LEA", "PUSH", "NOP", "XCHG", "MOVZX", "MOVSX", "LEAVE")
+
+
+def leaves_compare_flags(before_ret: list[str]) -> bool:
+    """``before_ret``: the mnemonics before a ``RET`` (last one nearest to it). True when walking back over
+    instructions that keep the flags (``POP``, ``MOV`` ...) reaches a ``CMP`` or ``TEST``: the routine returns
+    its comparison in the flags (``@LStrCmp``, ``@PStrCmp``, ``@WStrCmp``). A normal function ends with the
+    flags of an ``XOR``, ``ADD`` or ``SETcc`` result, not of a bare compare."""
+    for m in reversed(before_ret):
+        m = m.upper()
+        if m in FLAG_NEUTRAL:
+            continue
+        return m in ("CMP", "TEST")
+    return False
+
+
+EQUALITY = ("JZ", "JE", "JNZ", "JNE", "SETZ", "SETE", "SETNZ", "SETNE", "CMOVZ", "CMOVE", "CMOVNZ", "CMOVNE")
+
+
+def needs_all_flags(mnemonic: str) -> bool:
+    """A consumer that reads more than ZF (``JL``, ``JBE``, ``SETG``, ``ADC`` ...): the routine must define
+    CF, ZF, SF and OF, not only ZF."""
+    return flag_consumer(mnemonic) and mnemonic.upper() not in EQUALITY
+
+
+EBP_BIAS = 4             # Ghidra's stack offset of the saved EBP: [EBP + n] is stack offset n - 4
+FRAME_CATEGORY = "/airlock"
+
+
+def frame_layout(variables: list[tuple[int, int, str]], local_size: int, param_size: int
+                 ) -> tuple[int, int, list[tuple[int, int, str]]]:
+    """Layout of a procedure's frame as a structure whose pointer points at EBP. ``variables``: ``(Ghidra stack
+    offset, length, name)``. Returns ``(pointer offset, size, [(structure offset, length, name)])``: the offset
+    is how far EBP lies behind the structure start; the fields keep the frame order, overlapping and
+    zero-length variables and repeated names are dropped. The size depends on the frame size only (not on the
+    variables), so a rename or a new variable keeps the pointer type stable."""
+    lo = -(max(local_size, 0) + 8)
+    hi = max(max(param_size, 0) + 8, 8)
+    for off, ln, _n in variables:
+        lo = min(lo, off + EBP_BIAS)
+        hi = max(hi, off + EBP_BIAS + ln)
+    fields: list[tuple[int, int, str]] = []
+    seen: set[str] = set()
+    end = lo
+    for off, ln, name in sorted(variables, key=lambda v: v[0]):
+        at = off + EBP_BIAS
+        if ln <= 0 or at < end or not name or name in seen:
+            continue
+        seen.add(name)
+        fields.append((at - lo, ln, name))
+        end = at + ln
+    return -lo, hi - lo, fields
 
 
 def is_nested(pushed: list[bool]) -> bool:
@@ -121,6 +179,25 @@ def _followed_by_flags(call: Any) -> bool:
     return nxt is not None and flag_consumer(str(nxt.getMnemonicString()))
 
 
+def _compare_exit(listing: Any, f: Any) -> bool:
+    """Some ``RET`` of ``f`` follows a ``CMP`` / ``TEST`` that nothing disturbs (``leaves_compare_flags``)."""
+    ins = listing.getInstructions(f.getBody(), True)
+    for _ in range(MAX_BODY_INSNS):
+        if not ins.hasNext():
+            break
+        cur = ins.next()
+        if str(cur.getMnemonicString()).upper() != "RET":
+            continue
+        seq: list[str] = []
+        prev = cur.getPrevious()
+        while prev is not None and len(seq) < PUSH_WINDOW and prev.getFallThrough() == cur.getAddress():
+            seq.append(str(prev.getMnemonicString()))
+            cur, prev = prev, prev.getPrevious()
+        if leaves_compare_flags(list(reversed(seq))):
+            return True
+    return False
+
+
 def _clone(params: list[Any], program: Any) -> list[Any]:
     from ghidra.program.model.listing import ParameterImpl  # type: ignore
     from ghidra.program.model.symbol import SourceType  # type: ignore
@@ -155,19 +232,55 @@ def _set_dynarr(program: Any, f: Any) -> bool:
     return True
 
 
-def _set_flag_result(program: Any, f: Any) -> bool:
+FLAGS_TYPE = "cmpflags"
+WIDE_FLAGS = ("OF", "SF", "ZF", "CF")        # joined storage: first register = most significant byte
+
+
+def _flags_type(program: Any) -> Any:
+    """``struct cmpflags { bool cf, zf, sf, of; }``: the four flags a comparison routine returns, in the little
+    endian order of the joined storage (``OF, SF, ZF, CF``)."""
+    from ghidra.program.model.data import (BooleanDataType, CategoryPath, DataTypeConflictHandler,  # type: ignore
+                                           StructureDataType)
+    dtm = program.getDataTypeManager()
+    cat = CategoryPath(FRAME_CATEGORY)
+    old = dtm.getDataType(cat, FLAGS_TYPE)
+    if old is not None:
+        return old
+    st = StructureDataType(cat, FLAGS_TYPE, 0, dtm)
+    for n in ("cf", "zf", "sf", "of"):
+        st.add(BooleanDataType.dataType, n, None)
+    return dtm.resolve(st, DataTypeConflictHandler.KEEP_HANDLER)
+
+
+def _flag_state(f: Any) -> str:
+    """How ``f`` returns flags now: ``"zf"`` (a bool in ZF), ``"wide"`` (CF, ZF, SF and OF) or ``""``."""
+    try:
+        regs = [str(r.getName()).upper() for r in f.getReturn().getVariableStorage().getRegisters()]
+    except Exception:  # noqa: BLE001
+        return ""
+    if regs == ["ZF"]:
+        return "zf"
+    return "wide" if sorted(regs) == sorted(WIDE_FLAGS) else ""
+
+
+def _set_flag_result(program: Any, f: Any, wide: bool = False) -> bool:
+    """Return the comparison in the flags: a ``bool`` in ZF for equality consumers (``jz``, ``jnz``), else a
+    ``cmpflags`` in CF, ZF, SF and OF, so that ``jl``/``jb``/``jbe``/``setg`` read the compare result (the
+    decompiler shows ``if (!r.cf && !r.zf)``). **[verified]** Ghidra 12.1.4."""
     from ghidra.program.model.data import BooleanDataType  # type: ignore
     from ghidra.program.model.listing import Function, ReturnParameterImpl, VariableStorage  # type: ignore
     from ghidra.program.model.symbol import SourceType  # type: ignore
     from java.util import ArrayList  # type: ignore
-    zf = program.getLanguage().getRegister("ZF")
-    if zf is None:
+    lang = program.getLanguage()
+    regs = [lang.getRegister(n) for n in (WIDE_FLAGS if wide else ("ZF",))]
+    if any(r is None for r in regs):
         return False
     params = ArrayList()
     for p in _clone(list(f.getParameters()), program):
         params.add(p)
     try:
-        ret = ReturnParameterImpl(BooleanDataType.dataType, VariableStorage(program, [zf]), program)
+        ret = ReturnParameterImpl(_flags_type(program) if wide else BooleanDataType.dataType,
+                                  VariableStorage(program, regs), program)
         f.updateFunction(None, ret, params, Function.FunctionUpdateType.CUSTOM_STORAGE, True, SourceType.USER_DEFINED)
     except Exception:  # noqa: BLE001
         return False
@@ -223,12 +336,104 @@ def _mark_nested(program: Any, f: Any) -> bool:
     return True
 
 
+def frame_names(entry: int) -> tuple[str, str]:
+    """(structure name, pointer type name) of the frame of the procedure at ``entry``."""
+    return f"frame_{entry:08x}", f"frame_{entry:08x}_p"
+
+
+def _field_type(dt: Any, length: int) -> Any:
+    """The variable's type, or for ``undefined``/mismatched ones an integer of that size (the decompiler drops
+    ``undefined`` components of a structure)."""
+    from ghidra.program.model.data import (ArrayDataType, ByteDataType, UnsignedIntegerDataType,  # type: ignore
+                                           UnsignedLongLongDataType, UnsignedShortDataType)
+    if dt is not None and int(dt.getLength()) == length and not str(dt.getName()).startswith("undefined"):
+        return dt
+    return {1: ByteDataType.dataType, 2: UnsignedShortDataType.dataType, 4: UnsignedIntegerDataType.dataType,
+            8: UnsignedLongLongDataType.dataType}.get(length) or ArrayDataType(ByteDataType.dataType, length, 1)
+
+
+def ensure_frame_type(program: Any, parent: Any) -> Any:
+    """Build (or rebuild in place) the structure of ``parent``'s stack frame and the pointer type that points at
+    its EBP, from the variables the project holds now: a child's ``parent_frame`` shows the parent's current
+    variable names (``ADJ(parent_frame)->local_150``). The Ghidra project stays the source of truth; the
+    structure is derived from the parent's stack frame and ``refresh_frame`` rebuilds it after a rename."""
+    from ghidra.program.model.data import (CategoryPath, DataTypeConflictHandler, PointerTypedef,  # type: ignore
+                                           StructureDataType, ComponentOffsetSettingsDefinition)
+    frame = parent.getStackFrame()
+    variables = [(int(v.getStackOffset()), int(v.getLength()), str(v.getName())) for v in frame.getStackVariables()]
+    by_name = {str(v.getName()): v for v in frame.getStackVariables()}
+    back, size, fields = frame_layout(variables, int(frame.getLocalSize()), int(frame.getParameterSize()))
+    dtm = program.getDataTypeManager()
+    sname, pname = frame_names(int(parent.getEntryPoint().getOffset()))
+    st = StructureDataType(CategoryPath(FRAME_CATEGORY), sname, size, dtm)
+    for at, ln, name in fields:
+        try:
+            st.replaceAtOffset(at, _field_type(by_name[name].getDataType(), ln), ln, name, None)
+        except Exception:  # noqa: BLE001  one odd variable must not drop the frame
+            continue
+    st = dtm.resolve(st, DataTypeConflictHandler.REPLACE_HANDLER)
+    td = PointerTypedef(pname, st, 4, dtm)
+    td.setCategoryPath(CategoryPath(FRAME_CATEGORY))
+    ComponentOffsetSettingsDefinition.DEF.setValue(td.getDefaultSettings(), back)
+    return dtm.resolve(td, DataTypeConflictHandler.REPLACE_HANDLER)
+
+
+def refresh_frame(program: Any, func: Any) -> bool:
+    """After a rename or retype of a variable of ``func``: rebuild its frame structure when a nested procedure
+    uses it (the structure exists)."""
+    from ghidra.program.model.data import CategoryPath  # type: ignore
+    sname, _p = frame_names(int(func.getEntryPoint().getOffset()))
+    if program.getDataTypeManager().getDataType(CategoryPath(FRAME_CATEGORY), sname) is None:
+        return False
+    try:
+        ensure_frame_type(program, func)
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _link_frame(f: Any, td: Any) -> bool:
+    """Give the ``parent_frame`` parameter the frame pointer type (only while it is still ``void *``)."""
+    from ghidra.program.model.data import Pointer, VoidDataType  # type: ignore
+    from ghidra.program.model.symbol import SourceType  # type: ignore
+    for p in f.getParameters():
+        if str(p.getName()) != FRAME_NAME:
+            continue
+        dt = p.getDataType()
+        if not (isinstance(dt, Pointer) and isinstance(dt.getDataType(), VoidDataType)):
+            return False
+        try:
+            p.setDataType(td, SourceType.USER_DEFINED)
+        except Exception:  # noqa: BLE001
+            return False
+        return True
+    return False
+
+
+def frame_parents(rows: dict[int, list[tuple[int, int]]], nested: set[int]) -> dict[int, set[int]]:
+    """Entry of the procedure whose frame each nested procedure receives: the callers that push EBP, and for the
+    callers that pass their own frame link the parent of that caller."""
+    parents: dict[int, set[int]] = {k: {c for kind, c in rows[k] if kind == PUSH_EBP and c} for k in nested}
+    changed = True
+    while changed:
+        changed = False
+        for k in nested:
+            add = set()
+            for kind, c in rows[k]:
+                if kind == PUSH_LINK and c in parents:
+                    add |= parents[c]
+            if not add <= parents[k]:
+                parents[k] |= add
+                changed = True
+    return parents
+
+
 def apply_delphi_rtl(program: Any, is_stub: Any, monitor: Any = None) -> dict[str, int]:
     """Run the three rules over a 32-bit Delphi program (inside the caller's transaction, after
     ``pascalconv``). ``is_stub(function)`` tells the airlock stubs."""
     import jpype
     from ghidra.program.model.symbol import SourceType  # type: ignore
-    out = {"dynarr": 0, "flags": 0, "nested": 0}
+    out = {"dynarr": 0, "flags": 0, "flags_wide": 0, "nested": 0, "frames": 0}
     listing = program.getListing()
     refman = program.getReferenceManager()
     fm = program.getFunctionManager()
@@ -255,9 +460,14 @@ def apply_delphi_rtl(program: Any, is_stub: Any, monitor: Any = None) -> dict[st
         sites = _call_sites(refman, listing, entry)
         if not sites:
             continue
-        if f.getSignatureSource() != SourceType.USER_DEFINED and is_flag_routine([_followed_by_flags(c) for c in sites]):
-            if _set_flag_result(program, f):
+        followed = [_followed_by_flags(c) for c in sites]
+        state = _flag_state(f)
+        if (f.getSignatureSource() != SourceType.USER_DEFINED or state == "zf") and is_flag_routine(
+                followed, compare_exit=len(sites) < MIN_FLAG_SITES and any(followed) and _compare_exit(listing, f)):
+            wide = any(needs_all_flags(str(c.getNext().getMnemonicString())) for c in sites if c.getNext() is not None)
+            if (wide and state != "wide" or not wide and not state) and _set_flag_result(program, f, wide):
                 out["flags"] += 1
+                out["flags_wide"] += wide
         row = []
         for c in sites:
             caller = fm.getFunctionContaining(c.getAddress())
@@ -276,4 +486,19 @@ def apply_delphi_rtl(program: Any, is_stub: Any, monitor: Any = None) -> dict[st
     for key in sorted(nested):
         if _mark_nested(program, funcs[key]):
             out["nested"] += 1
+    types: dict[int, Any] = {}
+    for key, owners in sorted(frame_parents(frames, nested).items()):
+        if len(owners) != 1:
+            continue
+        owner = next(iter(owners))
+        parent = fm.getFunctionAt(funcs[key].getEntryPoint().getNewAddress(owner))
+        if parent is None:
+            continue
+        if owner not in types:
+            try:
+                types[owner] = ensure_frame_type(program, parent)
+            except Exception:  # noqa: BLE001
+                types[owner] = None
+        if types[owner] is not None and _link_frame(funcs[key], types[owner]):
+            out["frames"] += 1
     return out

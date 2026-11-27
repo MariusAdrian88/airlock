@@ -323,6 +323,8 @@ def _variable_op(args: dict[str, Any], label: str, new_name: str | None, type_te
             dt = _parse_type(program, type_text) if type_text is not None else None
             is_param = bool(sym.isParameter())
             HighFunctionDBUtil.updateDBVariable(sym, new_name, dt, SourceType.USER_DEFINED)
+            from . import delphirtl
+            delphirtl.refresh_frame(program, func)     # nested procedures of a Delphi parent show the new name
         finally:
             di.dispose()
         return {**_fn_info(func), "variable": var, "new_name": new_name, "is_param": is_param,
