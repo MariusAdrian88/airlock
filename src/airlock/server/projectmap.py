@@ -268,24 +268,55 @@ def knowledge_lines(pp: ProjectPaths, store: Store) -> list[str]:
     return out
 
 
-def frontier_rows(store: Store, runtime_ids: set[int], top: int = FRONTIER_TOP) -> list[dict[str, Any]]:
-    """Unnamed functions with the most distinct callers; evidence (strings, imports) raises the rank."""
+FRONTIER_POOL = 120      # candidates per ranking: the most called per binary, then scored on their evidence
+
+
+def _ui_hints(store: Store, bid: int, entry: int, cache: dict[int, Any]) -> list[str]:
+    """UI links of a function (message map handler of a menu item / control, DFM or Qt handler): short texts."""
+    out: list[str] = []
+    try:
+        if store.db.execute("SELECT 1 FROM msgmap_entry WHERE binary_id=? AND handler=? LIMIT 1",
+                            (bid, entry)).fetchone():
+            from airlock.server.uijoin import UiIndex
+            if bid not in cache:
+                cache[bid] = UiIndex(store, bid)
+            out += cache[bid].handler_hints(entry)[:1]
+        from airlock.server import delphi, qt
+        out += delphi.hints_for(store, bid, entry)[:1] + qt.hints_for(store, bid, entry)[:1]
+    except Exception:  # noqa: BLE001  evidence is an extra
+        return out
+    return [h for h in out if h]
+
+
+def frontier_candidates(store: Store, runtime_ids: set[int], binary_id: int | None = None) -> tuple[list[dict[str, Any]], int]:
+    """(ranked unnamed called functions, how many unnamed called functions exist). One ranking for the
+    project map (its first ``FRONTIER_TOP``) and the ``frontier`` tool: the ``FRONTIER_POOL`` most called
+    functions of the usable binaries (``binary_id`` limits it to one), each scored on callers plus
+    evidence (strings, imports, UI links)."""
     pool: list[dict[str, Any]] = []
+    total = 0
     for b in store.list_binaries():
-        if b.id in runtime_ids or _status(store, b.id) not in USABLE_STATES:
+        if (binary_id is not None and b.id != binary_id) or b.id in runtime_ids                 or _status(store, b.id) not in USABLE_STATES:
             continue
+        where = ("e.binary_id=? AND e.dst_fn IS NOT NULL "
+                 "AND e.src_fn IS NOT NULL AND e.src_fn<>e.dst_fn AND e.kind IN (" + CODE_SQL + ") "
+                 "AND f.name_state='auto' AND f.name GLOB 'FUN_[0-9a-fA-F]*' "   # still a Ghidra default name
+                 "AND f.is_thunk=0 AND f.is_external=0 AND f.space='ram' "
+                 "AND f.entry NOT BETWEEN ? AND ?")        # managed methods carry real names
+        args = (b.id, DN_METHOD_LO, DN_METHOD_HI - 1)
+        total += int(store.db.execute(
+            f"SELECT COUNT(DISTINCT f.id) FROM edge e JOIN function f ON f.id=e.dst_fn WHERE {where}",
+            args).fetchone()[0])
         for r in store.db.execute(
                 "SELECT f.id, f.space, f.entry, f.name, f.namespace, COUNT(DISTINCT e.src_fn) AS c "
-                "FROM edge e JOIN function f ON f.id=e.dst_fn WHERE e.binary_id=? AND e.dst_fn IS NOT NULL "
-                f"AND e.src_fn IS NOT NULL AND e.src_fn<>e.dst_fn AND e.kind IN ({CODE_SQL}) "
-                "AND f.name_state='auto' AND f.is_thunk=0 AND f.is_external=0 AND f.space='ram' "
-                "AND f.entry NOT BETWEEN ? AND ? "         # managed methods carry real names
-                "GROUP BY f.id ORDER BY c DESC, f.entry LIMIT 30", (b.id, DN_METHOD_LO, DN_METHOD_HI - 1)):
+                f"FROM edge e JOIN function f ON f.id=e.dst_fn WHERE {where} "
+                "GROUP BY f.id ORDER BY c DESC, f.entry LIMIT ?", (*args, FRONTIER_POOL)):
             pool.append({"binary": b, "id": r["id"], "space": r["space"], "entry": r["entry"],
                          "name": r["name"], "ns": r["namespace"], "callers": r["c"]})
     pool.sort(key=lambda p: (-p["callers"], p["binary"].id, p["entry"]))
-    for p in pool[:max(top * 3, 30)]:
-        b = p["binary"]
+    pool = pool[:FRONTIER_POOL]
+    ui_cache: dict[int, Any] = {}
+    for p in pool:
         p["strings"] = [r["value"] for r in store.db.execute(
             "SELECT DISTINCT s.value FROM edge e JOIN string s ON s.binary_id=e.binary_id AND "
             "s.address=e.dst_addr WHERE e.src_fn=? AND e.kind IN ('read','data','write') "
@@ -297,10 +328,23 @@ def frontier_rows(store: Store, runtime_ids: set[int], top: int = FRONTIER_TOP) 
             "UNION SELECT t.name FROM edge e JOIN function t ON t.id=e.dst_fn WHERE e.src_fn=? "
             f"AND t.is_thunk=1 AND e.kind IN ({CODE_SQL})) ORDER BY name LIMIT 3",
             (p["id"], p["id"]))]
-        p["score"] = p["callers"] + (3 if p["strings"] or p["imports"] else 0)
-    ranked = sorted(pool[:max(top * 3, 30)],
-                    key=lambda p: (-p["score"], p["binary"].id, p["entry"]))
-    return ranked[:top]
+        p["callees"] = int(store.db.execute(
+            "SELECT COUNT(DISTINCT dst_fn) FROM edge WHERE src_fn=? AND dst_fn IS NOT NULL "
+            f"AND dst_fn<>src_fn AND kind IN ({CODE_SQL})", (p["id"],)).fetchone()[0])
+        p["ui"] = _ui_hints(store, p["binary"].id, p["entry"], ui_cache)
+        p["score"] = p["callers"] + (3 if p["strings"] or p["imports"] else 0) + (2 if p["ui"] else 0)
+    pool.sort(key=lambda p: (-p["score"], p["binary"].id, p["entry"]))
+    return pool, total
+
+
+def frontier_rows(store: Store, runtime_ids: set[int], top: int = FRONTIER_TOP) -> list[dict[str, Any]]:
+    """The first ``top`` of ``frontier_candidates`` (the map section)."""
+    return frontier_candidates(store, runtime_ids)[0][:top]
+
+
+def frontier_evidence(p: dict[str, Any]) -> list[str]:
+    return ([fx._short(s, 28) for s in p["strings"]] + [f"calls {n}" for n in p["imports"]]
+            + [f"ui {h}" for h in p.get("ui", [])])
 
 
 def frontier_lines(store: Store, runtime_ids: set[int]) -> list[str]:
@@ -310,10 +354,9 @@ def frontier_lines(store: Store, runtime_ids: set[int]) -> list[str]:
     out = []
     for p in rows:
         b = p["binary"]
-        ev = [fx._short(s, 28) for s in p["strings"]] + [f"calls {n}" for n in p["imports"]]
+        ev = frontier_evidence(p)
         out.append(f"{_fn_label(store, b.name, b.pointer_size or 4, p['space'], p['entry'], p['name'], p['ns'])}"
-                   f" | {p['callers']} caller{'s' if p['callers'] != 1 else ''}" + (f" | {'; '.join(ev)}" if ev else "")
-                   )
+                   f" | {p['callers']} caller{'s' if p['callers'] != 1 else ''}" + (f" | {'; '.join(ev)}" if ev else ""))
     return out
 
 

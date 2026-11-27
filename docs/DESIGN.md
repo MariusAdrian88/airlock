@@ -931,6 +931,7 @@ omitted when the project has one binary. With several ready binaries,
 |---|---|---|
 | `type_inspect` | `name` or `address` | struct/union/enum layout: offset, size, type, name |
 | `type_search` | `query`, `limit=20` | matching data type paths |
+| | | **[verified]** worker ops read the program's DataTypeManager (types of the program and those copied from applied archives); `type_search` takes a substring or `*`/`?` glob over name or path and lists path, kind, size with the real total; `type_inspect` takes a name, a `/path` or an address (the data defined there); struct/union members are listed as offset, size, type, name, comment; a name matching several types lists the paths (`ambiguous`), an unknown name lists up to 5 near names. Enum, typedef and function-definition paths: **[verify]** in Ghidra. |
 
 ### annotate (requires `allow_writes`)
 

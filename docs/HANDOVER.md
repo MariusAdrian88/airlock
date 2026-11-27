@@ -1,9 +1,16 @@
 # Handover
 
-Last updated: 2026-11-06. **Release 0.1.0** (tag `v0.1.0`, GitHub release with wheel and sdist).
+Last updated: 2026-11-27. **Release 0.1.0** (tag `v0.1.0`, GitHub release with wheel and sdist).
 CI (`.github/workflows/ci.yml`) runs the unit tests on Python 3.10 and 3.13 for every push.
 
-Next (in this order; new features such as `type_inspect`/`type_search` wait until these are done):
+2026-11-27: the 4 catalog tools that returned `error not_implemented` are built: `type_inspect`, `type_search`
+(worker op over the program's DataTypeManager; enum/typedef/funcdef paths **[verify]** in Ghidra), `reindex`
+(scopes stale/analyzers/all, background jobs shown in `index_status`; notes, specs and agent features are kept)
+and `frontier` (ranks only `FUN_<hex>` functions; the map's Frontier section is its first 10). Checked once on
+WinMTR64 (real-data target). A GitHub wiki user manual (26 pages) is published; it follows the code where
+DESIGN.md is out of date (worker ping/restart, `airlock close`, cursors in memory, schema names, package layout).
+
+Next (in this order):
 - .NET N4: `dotnet.parse_file` speed (3-6 s per 3 MB assembly), sequential layout offsets, enum names in the IL listing.
 - Fix pass on a fresh index: Tile Studio still has about 97 direct call targets with no function after the first
   index (on-demand creation makes them); see `tests/realdata/README.md`.
@@ -30,7 +37,7 @@ fixture only (gitignored via a generic `tests/fixtures/` rule plus the exact
 path in `.git/info/exclude`). Never name it or quote anything from it in
 tracked files or commit messages; results live in local memory notes only.
 
-Tests: `pytest -q` → 1575 passed, 49 skipped (~1-3 min; pytest-xdist, at most 8 workers by default; Ghidra runs with `--binary`/`--xbin` are serial). Ghidra suites:
+Tests: `pytest -q` → 1584 passed, 56 skipped (~1-3 min; pytest-xdist, at most 8 workers by default; Ghidra runs with `--binary`/`--xbin` are serial). Ghidra suites:
 `pytest -q -m ghidra --binary=<exe>` (notepad copy) and
 `--xbin=<folder>` (an exe + a DLL it imports, from System32).
 

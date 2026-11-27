@@ -28,6 +28,7 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 | `no_binary` | The project has no binaries. | Add files with `program_add`. |
 | `bad_file` | A file in `add=` or `remove=` is not in the scan. | Use file names from `program_scan`. |
 | `bad_option` | The analysis option is not offered. | Use an option that `program_scan` lists. |
+| `bad_scope` | The `reindex` scope is not `stale`, `analyzers` or `all`. | Use one of the three. |
 | `no_manifest` | The project has no manifest (file list). | Create the project again with `project_create`. |
 | `no_source` | The program folder of the project is gone. | Restore the folder or move it back. |
 | `unsupported` | The file is not a Windows PE file. | Give a PE executable or DLL. |
@@ -42,7 +43,7 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 | `not_analysed` | The binary is queued, in analysis, or failed. The message shows the state. | Wait and call `index_status`. If it failed, read `worker.log`. |
 | `ambiguous_binary` | The project has several binaries and the call named none, or the name matches several. | Name the binary with `binary=`. |
 | `busy` | The worker is busy with another job. | Wait. Call `index_status`. |
-| `no_program` | The binary is not in the Ghidra project, or the project switched. | Call `reindex` or `program_add`. |
+| `no_program` | The binary is not in the Ghidra project, or the project switched. | Call `reindex` (it opens the project again) or `program_add`. |
 | `wrong_project` | The worker works on another project. | Retry when the other work is done. |
 | `project_locked` | Another process holds the Ghidra project. | Close the project in the Ghidra GUI. |
 

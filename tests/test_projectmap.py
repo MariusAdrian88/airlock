@@ -83,6 +83,18 @@ def test_frontier_ranks_by_callers_and_skips_named(proj):
     assert "recently named: parse_log (0x00401100) in app.exe" in "\n".join(pm.knowledge_lines(pp, st))
 
 
+def test_frontier_skips_auto_functions_with_real_names(proj):
+    ctx, pp, st, _ = proj
+    rt = proj[3][2]
+    before_total = pm.frontier_candidates(st, {rt})[1]
+    with st.db:                                    # analysis named it (library/demangled), state stays 'auto'
+        st.db.execute("UPDATE function SET name='__security_check_cookie' WHERE name='FUN_a'")
+    rows, total = pm.frontier_candidates(st, {rt})
+    names = [r["name"] for r in rows]
+    assert "__security_check_cookie" not in names and "FUN_b" in names
+    assert total == before_total - 1
+
+
 def test_clean_map_has_no_code_names(proj):
     ctx, pp, st, _ = proj
     pm.set_purpose(st, "Edits brew logs with app.exe, see lib.dll near 0x00401100.")

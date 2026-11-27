@@ -1,4 +1,4 @@
-"""admin set: project_info, index_status. reindex, frontier come later."""
+"""admin set: project_info, index_status, reindex, frontier."""
 
 from __future__ import annotations
 
@@ -9,6 +9,11 @@ from airlock.config.catalog import CATALOG
 from airlock.server.context import ServerContext
 from airlock.server.registry import tool
 from airlock.worker.protocol import WorkerError
+from airlock.server import reindex as rx
+from airlock.server.indexer import IndexerError
+
+
+NL = chr(10)
 
 
 def _wrap_list(label: str, items: list[str], width: int = 78, more: str = "") -> list[str]:
@@ -189,4 +194,92 @@ def _project_lines(ix, p: str, st) -> list[str]:
         shown += 1
     if len(q.rows) > shown:
         out.append(f"  +{len(q.rows) - shown} more")
-    return out
+    return out + rx.status_lines(ix, p)
+
+
+@tool("reindex", "Rebuild derived index parts in the background (scope stale, analyzers or all) and return a job id; "
+                 "binary limits it to one binary.")
+def reindex(ctx: ServerContext, binary: str = "", scope: str = "stale") -> str:
+    from airlock.server.tools.common import bind_binary
+    from airlock.server.indexer import IndexerError
+    sc = scope.strip().lower() or "stale"
+    if sc not in rx.SCOPES:
+        return f"error bad_scope: scope '{scope}' is not one of {', '.join(rx.SCOPES)}."
+    ix = ctx.indexer
+    if binary.strip():
+        bd = bind_binary(ctx, binary.strip(), require_ready=False)
+        if isinstance(bd, str):
+            return bd
+        project, st, every = bd.project, bd.store, [bd.binary]
+    else:
+        try:
+            project = ix.resolve_project(None)
+        except IndexerError as e:
+            return e.message
+        st = ix.store(project)
+        every = st.list_binaries()
+        if not every:
+            return f"error no_binary: project '{project}' has no binaries."
+    ready, skipped = [], []
+    for b in every:
+        err = ix.not_ready_error(project, st, b)
+        (skipped if err else ready).append((b, err))
+    if binary.strip() and skipped:
+        return skipped[0][1] or "error not_analysed: binary is not ready."
+    lines = [f"{b.name}: {err.split('(', 1)[-1].rstrip('.)') if err and '(' in err else 'not ready'}; skipped."
+             for b, err in skipped]
+    bins = [b for b, _ in ready]
+    if not bins:
+        return "error not_analysed: no binary of the project is ready."
+    job, facts = rx.start(ix, project, bins, sc)
+    if job is None:
+        names = f"{len(bins)} binar{'y' if len(bins) == 1 else 'ies'}"
+        return NL.join([f"reindex {sc}: nothing to rebuild in {names}; every derived part is current.",
+                          *facts, *lines])
+    return NL.join([f"reindex {job.id} queued: scope {sc}, {len(bins)} binar{'y' if len(bins) == 1 else 'ies'}, "
+                      f"{job.total} steps ({rx.summary(job)}); progress in index_status.", *facts, *lines])
+
+
+@tool("frontier", "List unnamed functions ranked by callers and by their strings, imports and UI links; "
+                  "binary limits it to one binary.")
+def frontier(ctx: ServerContext, limit: int = 20, binary: str = "", cursor: str = "", budget: int = 0) -> str:
+    from airlock.server import features as fx
+    from airlock.server import projectmap as pm
+    from airlock.server.budget import CursorError, fit_lines, resume_lines
+    from airlock.server.selectors import fmt_addr
+    from airlock.server.tools.common import bind_binary, budget_for
+    bud = budget_for(ctx, budget)
+    n = max(int(limit), 1)
+    args = {"limit": n, "binary": binary}
+    if cursor:
+        try:
+            return resume_lines(cursor, bud, "prose", tool="frontier", args=args, max_lines=n)[0]
+        except CursorError as e:
+            return e.message
+    ix = ctx.indexer
+    only = None
+    if binary.strip():
+        bd = bind_binary(ctx, binary.strip())
+        if isinstance(bd, str):
+            return bd
+        project, st, only = bd.project, bd.store, bd.binary.id
+    else:
+        try:
+            project = ix.resolve_project(None)
+        except IndexerError as e:
+            return e.message
+        st = ix.store(project)
+    pp = ix.paths(project)
+    runtime = fx.manifest_inputs(pp, st, pm.load_manifest(pp))[0]
+    ranked, total = pm.frontier_candidates(st, runtime, only)
+    if not ranked:
+        return "no unnamed called functions yet: needs a ready binary outside the runtime group."
+    lines = [f"frontier: {len(ranked)} ranked of {total} unnamed called functions; score = callers + 3 for strings or "
+             "imports + 2 for a UI link"]
+    for p in ranked:
+        b = p["binary"]
+        name = f"{p['ns']}::{p['name']}" if p["ns"] else (p["name"] or "?")
+        ev = pm.frontier_evidence(p)
+        lines.append(f"[{b.name}] {fmt_addr(p['entry'], b.pointer_size or 4, p['space'])} {name} | score {p['score']} | "
+                     f"callers {p['callers']} callees {p['callees']}" + (f" | {'; '.join(ev)}" if ev else ""))
+    return fit_lines(lines, bud, "prose", tool="frontier", args=args, max_lines=n + 1, page=n)[0]

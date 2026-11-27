@@ -24,9 +24,9 @@ def test_only_implemented_configured_tools_are_listed(tmp_path):
                           "pe_resources", "dialogs", "menus", "string_tables", "version_info",
                           "rtti_classes", "vtable", "mfc_message_maps", "qt_metaobjects",
                           "trace_values", "switch_tables", "constants",
-                          "ole_streams", "hexdump", "file_diff", "record_guess"}
+                          "ole_streams", "hexdump", "file_diff", "record_guess", "type_inspect", "type_search", "reindex", "frontier"}
     assert {"function_map", "cluster_label", "path", "graph_export"} <= set(names)
-    assert "type_inspect" in ctx.not_implemented
+    assert "type_inspect" not in ctx.not_implemented
     pi = next(t for t in tools if t.name == "project_info")
     dumped = pi.model_dump(exclude_none=True)
     assert all("output_schema" not in t.model_dump(exclude_none=True) for t in tools)
@@ -75,7 +75,7 @@ def test_unimplemented_tools_return_one_line_error(tmp_path):
     assert registry.call(ctx, "function").startswith("error wrong_role:")
     # a catalog tool without an implementation (annotate set) in a dirty session
     ctx.session = __import__("airlock.server.roles", fromlist=["x"]).SessionState("dirty", None)
-    assert registry.call(ctx, "type_search") == (
+    assert registry.not_implemented_error("type_search") == (
         "error not_implemented: type_search is planned for M2 and not available yet.")
     assert registry.call(ctx, "nope").startswith("error unknown_tool:")
     ctx.worker.stop()

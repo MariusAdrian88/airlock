@@ -145,8 +145,8 @@ Projects, queue, subsystem map and status.
 
 | Tool | clean_safe | writes | always_on | What it does |
 |---|---|---|---|---|
-| `reindex` | no | no | no | Rebuild stale parts of the index. |
-| `frontier` | no | no | no | Rank unnamed functions to reverse next. |
+| `reindex` | no | no | no | Rebuild derived index parts in the background (scope stale, analyzers or all) and return a job id. |
+| `frontier` | no | no | no | Rank unnamed functions to reverse next by callers, strings, imports and UI links. |
 | `program_add` | no | no | no | Queue more files of the project's program folder. |
 | `function_map` | no | no | no | List the subsystem clusters or the functions of one cluster. |
 | `cluster_label` | no | no | no | Name a subsystem cluster. |

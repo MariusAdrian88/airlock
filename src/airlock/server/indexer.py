@@ -573,13 +573,15 @@ class Indexer:
             write_manifest(paths.manifest, cur)
         return len(self.enqueue(slug, added))
 
-    def refresh_fixups(self, project: str, store: Store) -> int:
+    def refresh_fixups(self, project: str, store: Store, only: set[int] | None = None) -> int:
         """Ready binaries whose stored collector version (meta ``collector:<id>``) is not the
         worker's: run the worker's ``apply_fixups`` (no re-analysis), re-read the function rows
         (calling conventions) and store the new analysis profile, which invalidates the old
-        decompiles. Returns the number of binaries refreshed."""
+        decompiles. ``only`` limits it to those binary ids. Returns the number of binaries refreshed."""
         n = 0
         for b in store.list_binaries():
+            if only is not None and b.id not in only:
+                continue
             if self.get_status(store, b.id)[0] != "ready" or self.job_for(project, b.id) is not None:
                 continue
             have = store.get_meta(f"collector:{b.id}")
@@ -591,6 +593,9 @@ class Indexer:
                 "program": program, "have_collector": int(have) if have else None,
                 "parameter_id": bool(self.config.defaults.get("decompiler_parameter_id", True)),
             }, timeout=3600)
+            if res.get("collector") is not None:      # what the worker has: ``reindex`` compares the stored versions
+                with store.db:
+                    store.set_meta("collector_worker", str(res["collector"]))
             if res.get("skipped"):
                 continue
             offset = 0

@@ -191,3 +191,4 @@ def load_tool_modules() -> None:
     from airlock.server.tools import delphi as delphi_tools  # noqa: F401
     from airlock.server.tools import qt as qt_tools  # noqa: F401
     from airlock.server.tools import dataflow as dataflow_tools  # noqa: F401
+    from airlock.server.tools import types as types_tools  # noqa: F401
