@@ -39,7 +39,7 @@ from airlock.server import cpp, delphi, dotnet, dotnet_meta, fnfix, idr, linking
 from airlock.server.bulk import SKIP_GROUPS, BulkScheduler
 from airlock.projects import (
     BUNDLE_SEP, ArtifactIntegrityError, ProjectPaths, bundle_entry_name, bundle_manifest, copy_artifact, detect,
-    list_projects, manifest_lock, project_paths, read_bundle_entry, read_manifest, read_sections, slugify,
+    hash_file, list_projects, manifest_lock, project_paths, read_bundle_entry, read_manifest, read_sections, slugify,
     store_artifact_bytes, write_manifest,
 )
 from airlock.worker.protocol import WorkerError
@@ -413,6 +413,12 @@ class Indexer:
         paths = self.paths(project, create=True)
         self.current = paths.name
         store = self.store(paths.name)
+        known = hash_file(src)
+        hit = next((b for b in store.list_binaries() if b.sha256 == known), None)
+        if hit is not None and (paths.artifacts / known).is_file():
+            hit_status, _ = self.get_status(store, hit.id)
+            if hit_status == "ready" or self.job_for(paths.name, hit.id) is not None:
+                return OpenResult(hit, hit_status, "already opened")
         try:
             sha, _ = copy_artifact(src, paths, validate=validate_pe)
         except ArtifactIntegrityError as e:
@@ -476,7 +482,7 @@ class Indexer:
         deferred = False
         for b in store.list_binaries():   # the server stopped in the after-ready work: the refresh steps below redo it
             if self.get_status(store, b.id)[0] == "finishing" and self.job_for(slug, b.id) is None:
-                claim = acquire_file_lock(self._claim_path(paths, b.sha256), blocking=False)
+                claim = acquire_file_lock(self._claim_path(paths, b.sha256), blocking=False, retry_s=0.1)
                 if claim is None:
                     deferred = True
                     continue
@@ -812,7 +818,7 @@ class Indexer:
                      original_path: str | None, est_funcs: int = 0) -> Job | None:
         """Register the binary (status queued) and put a job on the queue. None when the binary
         is ready, already queued/running, or not analysable."""
-        claim = acquire_file_lock(self._claim_path(paths, sha), blocking=False)
+        claim = acquire_file_lock(self._claim_path(paths, sha), blocking=False, retry_s=0.1)
         if claim is None:
             return None
         job = None

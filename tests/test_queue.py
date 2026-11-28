@@ -818,3 +818,35 @@ def test_internal_callers_never_wait_for_the_worker(tmp_path):
     assert src.count("self.ensure_open(project, wait_s=0)") == 3
     hold.set()
     idle(ctx)
+
+
+def test_enqueue_survives_a_short_status_probe_of_the_claim(tmp_path):
+    ctx, entries = make_project(tmp_path, [("app.exe", "core", 1)])
+    ix = ctx.indexer
+    claim_path = ix._claim_path(ix.paths("proj"), entries[0]["sha256"])
+    held, release = threading.Event(), threading.Event()
+
+    def probe():
+        with indexer.acquire_file_lock(claim_path, blocking=False):
+            held.set()
+            release.wait(0.03)
+
+    t = threading.Thread(target=probe)
+    t.start()
+    assert held.wait(5)
+    try:
+        assert ix.enqueue("proj", entries) == ["app.exe"]
+    finally:
+        t.join()
+    idle(ctx)
+
+
+def test_open_binary_of_a_ready_binary_does_not_copy_again(tmp_path, monkeypatch):
+    ctx, entries = make_project(tmp_path, [("app.exe", "core", 1)])
+    ix = ctx.indexer
+    assert ix.enqueue("proj", entries) == ["app.exe"]
+    idle(ctx)
+    assert states(ctx)["app.exe"] == "ready"
+    monkeypatch.setattr(indexer, "copy_artifact", lambda *a, **k: pytest.fail("copied again"))
+    res = ix.open_binary("proj", str(tmp_path / "srcprog" / "0_app.exe"))
+    assert res.status == "ready" and res.note == "already opened"

@@ -356,3 +356,19 @@ def test_project_create_state_counts():
     assert pc._state_counts([root, a, b], root, states) == " (1 importing, 1 queued)"
     assert pc._state_counts([root, b], root, states) == " (1 queued)"
     assert pc._state_counts([root], root, states) == ""
+
+
+def test_project_create_removes_only_stale_staging_folders(tmp_path, fake_scan):
+    import os
+    import time
+    ctx = make_ctx(tmp_path)
+    parent = tmp_path / "projects"
+    parent.mkdir(exist_ok=True)
+    old, new = parent / ".airlock-create-old", parent / ".airlock-create-new"
+    for d in (old, new):
+        d.mkdir()
+        (d / "x.bin").write_bytes(b"x")
+    past = time.time() - 2 * 3600
+    os.utime(old, (past, past))
+    assert pc.project_create(ctx, str(fake_scan), name="Stage", option="A").startswith("project Stage created")
+    assert not old.exists() and new.exists()

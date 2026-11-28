@@ -6,6 +6,9 @@ elicitation when the client supports it), then an option from the scan table.
 
 from __future__ import annotations
 
+import os
+import shutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -35,6 +38,23 @@ def _match(files, token: str):
         return exact[0]
     byname = [f for f in files if Path(f.rel_path).name.lower() == t]
     return byname[0] if len(byname) == 1 else None
+
+
+STALE_STAGING_S = 3600   # a staging folder this old belongs to a process that died
+
+
+def _remove_stale_staging(parent: Path) -> None:
+    cutoff = time.time() - STALE_STAGING_S
+    try:
+        entries = list(os.scandir(parent))
+    except OSError:
+        return
+    for e in entries:
+        try:
+            if e.name.startswith(".airlock-create-") and e.is_dir() and e.stat().st_mtime < cutoff:
+                shutil.rmtree(e.path, ignore_errors=True)
+        except OSError:
+            continue
 
 
 @tool("project_create", "Create a project folder for a program: scan it, pick an option "
@@ -102,6 +122,7 @@ def project_create(ctx: ServerContext, path: str, name: str = "", option: str = 
     })
     try:
         pp.root.parent.mkdir(parents=True, exist_ok=True)
+        _remove_stale_staging(pp.root.parent)
         with TemporaryDirectory(dir=pp.root.parent, prefix=".airlock-create-") as tmp:
             staged = project_paths(Path(tmp), slug, create=False).ensure()
             files = []
