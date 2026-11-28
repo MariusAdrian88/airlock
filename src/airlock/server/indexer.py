@@ -21,7 +21,6 @@ completed by the refresh steps there (no re-analysis).
 
 from __future__ import annotations
 
-import hashlib
 import itertools
 import logging
 import threading
@@ -29,17 +28,19 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 
 from airlock import logs
 from airlock.config import Config
+from airlock.file_lock import acquire_file_lock
 from airlock.index.store import USABLE_STATES, Binary, Store
 from airlock.server import estimate as est
 from airlock.server import cpp, delphi, dotnet, dotnet_meta, fnfix, idr, linking, peres, qt
 from airlock.server.bulk import SKIP_GROUPS, BulkScheduler
 from airlock.projects import (
-    BUNDLE_SEP, ProjectPaths, bundle_entry_name, bundle_manifest, copy_artifact, detect, hash_file, list_projects,
-    manifest_lock, project_paths, read_bundle_entry, read_manifest, read_sections, slugify, write_manifest,
+    BUNDLE_SEP, ArtifactIntegrityError, ProjectPaths, bundle_entry_name, bundle_manifest, copy_artifact, detect,
+    list_projects, manifest_lock, project_paths, read_bundle_entry, read_manifest, read_sections, slugify,
+    store_artifact_bytes, write_manifest,
 )
 from airlock.worker.protocol import WorkerError
 
@@ -180,6 +181,7 @@ class Job:
     program: str
     artifact: Path
     paths: ProjectPaths
+    claim: BinaryIO
     started: float = field(default_factory=time.monotonic)
     reached: threading.Event = field(default_factory=threading.Event)  # analysing/ready/error
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -196,6 +198,10 @@ class Job:
     already_analysed: bool = False
     managed: bool = False         # IL-only assembly: metadata index only, no Ghidra
     step: str = ""                # what the after-ready work is doing (status finishing)
+
+    def finish(self) -> None:
+        self.claim.close()
+        self.finished.set()
 
     @property
     def priority(self) -> tuple[int, int, int]:
@@ -247,7 +253,6 @@ class Indexer:
         self.current: str | None = None  # project of the last open_binary
         self._tls = threading.local()
         self._jobs: dict[tuple[str, int], Job] = {}
-        self._by_program: dict[str, Job] = {}
         self._lock = threading.RLock()
         self._queue: list[Job] = []          # waiting jobs (guarded by _lock)
         self._running: Job | None = None     # the job the queue thread is on
@@ -322,6 +327,20 @@ class Indexer:
     def job_for(self, project: str, binary_id: int) -> Job | None:
         return self._jobs.get((project, binary_id))
 
+    @staticmethod
+    def _claim_path(paths: ProjectPaths, sha: str) -> Path:
+        return paths.data / f"index-{sha}.lock"
+
+    def _owned_elsewhere(self, project: str, sha: str) -> bool:
+        path = self._claim_path(self.paths(project), sha)
+        if not path.is_file():
+            return False
+        claim = acquire_file_lock(path, blocking=False)
+        if claim is None:
+            return True
+        claim.close()
+        return False
+
     def describe(self, project: str, store: Store, b: Binary) -> tuple[str, str]:
         """(status, detail) for display; detail has progress or the error text."""
         status, err = self.get_status(store, b.id)
@@ -333,6 +352,11 @@ class Indexer:
         if status == "finishing" and job is not None:
             return status, job.step or "tables"
         if job is None:
+            if self._owned_elsewhere(project, b.sha256):
+                return status, "owned by another server"
+            status, err = self.get_status(store, b.id)
+            if status in FINAL:
+                return status, (err or "unknown error") if status == "error" else ""
             return "interrupted", f"was {status} when the server stopped"
         if status == "queued":
             with self._lock:
@@ -379,23 +403,33 @@ class Indexer:
         src = Path(path).expanduser()
         if not src.is_file():
             raise IndexerError("not_found", f"file '{path}' does not exist")
-        info = detect(src)
-        if info.format == "not-pe":
-            raise IndexerError("unsupported", f"'{src.name}' is not a PE file",
-                               "airlock opens Windows PE executables and DLLs")
+
+        def validate_pe(candidate: Path) -> None:
+            if detect(candidate).format == "not-pe":
+                raise IndexerError("unsupported", f"'{src.name}' is not a PE file",
+                                   "airlock opens Windows PE executables and DLLs")
+
+        validate_pe(src)
         paths = self.paths(project, create=True)
         self.current = paths.name
         store = self.store(paths.name)
-        sha = hash_file(src)
+        try:
+            sha, _ = copy_artifact(src, paths, validate=validate_pe)
+        except ArtifactIntegrityError as e:
+            raise IndexerError("artifact_integrity", str(e)) from e
         existing = next((b for b in store.list_binaries() if b.sha256 == sha), None)
         if existing is not None:
             status, _ = self.get_status(store, existing.id)
             live = self.job_for(paths.name, existing.id)
             if status == "ready" or live is not None:
                 return OpenResult(existing, status, "already opened")
-        sha, _ = copy_artifact(src, paths, sha)
         job = self._enqueue_one(paths, store, sha, src.name, None, "core", None, str(src))
-        assert job is not None
+        if job is None:
+            b = next((b for b in store.list_binaries() if b.sha256 == sha), None)
+            if b is None:
+                raise IndexerError("busy", f"'{src.name}' is being registered")
+            status, _ = self.get_status(store, b.id)
+            return OpenResult(b, status, "already opened")
         job.reached.wait(wait_s)
         b = store.get_binary_by_id(job.binary_id)
         assert b is not None
@@ -439,10 +473,17 @@ class Indexer:
         plog = logs.project_log(paths.logs)
         n = 0
         store = self.store(slug)
+        deferred = False
         for b in store.list_binaries():   # the server stopped in the after-ready work: the refresh steps below redo it
             if self.get_status(store, b.id)[0] == "finishing" and self.job_for(slug, b.id) is None:
-                self.set_status(store, b.id, "ready")
-                self._mf_update(slug, b.sha256, state="ready")
+                claim = acquire_file_lock(self._claim_path(paths, b.sha256), blocking=False)
+                if claim is None:
+                    deferred = True
+                    continue
+                with claim:
+                    if self.get_status(store, b.id)[0] == "finishing":
+                        self.set_status(store, b.id, "ready")
+                        self._mf_update(slug, b.sha256, state="ready")
         try:
             man = read_manifest(paths.manifest)
         except (OSError, ValueError):
@@ -469,7 +510,9 @@ class Indexer:
                 continue
             if (paths.artifacts / b.sha256).is_file():
                 n += len(self.enqueue(slug, [{"sha256": b.sha256, "path": b.name, "group": "core"}]))
-        if self._other_busy(slug):   # the refresh steps below open this project in the worker: later
+                if self.job_for(slug, b.id) is None and self.get_status(store, b.id)[0] not in FINAL:
+                    deferred = True
+        if deferred or self._other_busy(slug):   # the refresh steps below open this project in the worker: later
             with self._lock:
                 self._resumed.discard(slug)
             return n
@@ -487,7 +530,8 @@ class Indexer:
         try:
             from airlock.server import features as _fx  # features derived by an older version: derive again
             ready = linking.ready_ids(store)
-            if ready and store.feature_stats() and _fx.stale(store) and not linking.needs_relink(store):
+            if (ready and _fx.stale(store) and not linking.needs_relink(store)
+                    and (store.get_meta(_fx.FEATURES_VERSION_META) is not None or store.feature_stats())):
                 self._fire_ready(slug, ready[0])
         except Exception as e:  # noqa: BLE001  the feature index is an extra
             plog.warning("cannot refresh the features of %s: %s", slug, e)
@@ -553,13 +597,7 @@ class Indexer:
                 data = read_bundle_entry(art, e)
                 if data[:2] != b"MZ":
                     continue
-                esha = hashlib.sha256(data).hexdigest()
-                dest = paths.artifacts / esha
-                with manifest_lock(paths.manifest):
-                    if not dest.exists():
-                        tmp = dest.with_name(dest.name + ".part")
-                        tmp.write_bytes(data)
-                        tmp.replace(dest)
+                esha = store_artifact_bytes(data, paths)
                 added.append({"path": rel, "group": "core", "kind": "pe", "size": e.size, "code_size": 0,
                               "est_funcs": 0, "sha256": esha, "state": "queued", "managed": True})
             if added:
@@ -774,6 +812,21 @@ class Indexer:
                      original_path: str | None, est_funcs: int = 0) -> Job | None:
         """Register the binary (status queued) and put a job on the queue. None when the binary
         is ready, already queued/running, or not analysable."""
+        claim = acquire_file_lock(self._claim_path(paths, sha), blocking=False)
+        if claim is None:
+            return None
+        job = None
+        try:
+            job = self._register_job(paths, store, sha, name, rel_path, group, code_size,
+                                     original_path, est_funcs, claim)
+            return job
+        finally:
+            if job is None:
+                claim.close()
+
+    def _register_job(self, paths: ProjectPaths, store: Store, sha: str, name: str,
+                      rel_path: str | None, group: str, code_size: int | None,
+                      original_path: str | None, est_funcs: int, claim: BinaryIO) -> Job | None:
         slug = paths.name
         artifact = paths.artifacts / sha
         existing = next((b for b in store.list_binaries() if b.sha256 == sha), None)
@@ -802,7 +855,7 @@ class Indexer:
             program = (store.get_meta(f"program:{bid}") if existing is not None else None) \
                 or self._free_program_name(store, name, sha)
             store.set_meta(f"program:{bid}", program)
-            job = Job(slug, bid, program, artifact, paths, sha256=sha, rel_path=rel_path, group=group,
+            job = Job(slug, bid, program, artifact, paths, claim, sha256=sha, rel_path=rel_path, group=group,
                       code_size=0, seq=next(self._seq), managed=True)
             self.set_status(store, bid, "queued")
             self._mf_update(slug, sha, state="queued", error=None)
@@ -814,14 +867,13 @@ class Indexer:
         program = (store.get_meta(f"program:{bid}") if existing is not None else None) \
             or self._free_program_name(store, name, sha)
         store.set_meta(f"program:{bid}", program)
-        job = Job(slug, bid, program, artifact, paths, sha256=sha, rel_path=rel_path,
+        job = Job(slug, bid, program, artifact, paths, claim, sha256=sha, rel_path=rel_path,
                   group=group, code_size=int(code_size or 0), est_funcs=est_funcs,
                   seq=next(self._seq))
         self.set_status(store, bid, "queued")
         self._mf_update(slug, sha, state="queued", error=None)  # before the job can advance
         with self._lock:
             self._jobs[(slug, bid)] = job
-            self._by_program[program] = job
             self._queue.append(job)
             self._ensure_runner()
         return job
@@ -865,7 +917,7 @@ class Indexer:
                 job.started = time.monotonic()
                 self._run_job(job)
                 while not job.finished.wait(2.0):
-                    if not self.worker.running():
+                    if not job.extracting and not self.worker.running():
                         self._fail(job, "worker stopped while the binary was being processed; "
                                         "a server restart resumes it")
                         break
@@ -1064,9 +1116,9 @@ class Indexer:
 
     def _run_managed(self, job: Job) -> None:
         """An IL-only assembly: read the metadata with dnfile (seconds), no Ghidra, no queue."""
-        st = self.store(job.project)
         bid = job.binary_id
         try:
+            st = self.store(job.project)
             self._state(job, "extracting")
             t0 = time.monotonic()
             b = st.get_binary_by_id(bid)
@@ -1086,7 +1138,7 @@ class Indexer:
             self._plog(job).warning("linking failed for %s: %s", job.program, e)
         self._ready(job)
         job.reached.set()
-        job.finished.set()
+        job.finish()
 
     def _after_managed(self, job: Job) -> None:
         """Resources, then P/Invoke links to the other ready binaries (and theirs to this one)."""
@@ -1106,9 +1158,11 @@ class Indexer:
         self._fire_ready(job.project, me.id, job.program)
 
     def _fail(self, job: Job, message: str) -> None:
-        self._state(job, "error", message)
-        job.reached.set()
-        job.finished.set()
+        try:
+            self._state(job, "error", message)
+        finally:
+            job.reached.set()
+            job.finish()
 
     # -- events / extraction -----------------------------------------------
 
@@ -1116,8 +1170,10 @@ class Indexer:
         """Runs on the worker client's reader thread: must not call the worker."""
         if msg.get("event") != "progress" or msg.get("job") != "analysis":
             return
-        job = self._by_program.get(msg.get("program") or "")
-        if job is None:
+        with self._lock:
+            job = self._running
+        if (job is None or job.program != msg.get("program") or job.analysis_started is None
+                or job.finished.is_set()):
             return
         state = msg.get("state")
         if state == "done":
@@ -1137,9 +1193,9 @@ class Indexer:
                          daemon=True).start()
 
     def _extract_job(self, job: Job) -> None:
-        st = self.store(job.project)
         bid = job.binary_id
         try:
+            st = self.store(job.project)
             analysis_s = None
             if job.analysis_started is not None and not job.already_analysed:
                 analysis_s = round(time.monotonic() - job.analysis_started, 1)
@@ -1186,7 +1242,7 @@ class Indexer:
             self.bulk.schedule(job.project, job.binary_id, job.group)
         except Exception as e:  # the pass is an extra; the binary stays ready
             self._plog(job).warning("cannot schedule the decompile pass for %s: %s", job.program, e)
-        job.finished.set()
+        job.finish()
 
     def _ready(self, job: Job) -> None:
         """End of the index work (status finishing -> ready); the decompile pass comes after."""

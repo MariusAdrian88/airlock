@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from airlock.projects import (
     MANIFEST_VERSION, artifact_from_scan, manifest_lock, new_manifest, project_paths, read_manifest,
@@ -88,17 +89,6 @@ def project_create(ctx: ServerContext, path: str, name: str = "", option: str = 
     root_f = next((f for f in pes if f.rel_path == scan.root_exe), None) \
         or next((f for f in pes if not f.is_dll), pes[0])
 
-    try:
-        pp.root.mkdir(parents=True)
-    except FileExistsError:
-        return f"error exists: project '{slug}' already exists at {pp.root}."
-    pp.ensure()
-    files = []
-    for f in sorted(selected, key=lambda x: x.rel_path.lower()):
-        sha = artifact_from_scan(scan.root, f.rel_path, pp)
-        files.append({"path": f.rel_path, "group": f.group, "kind": f.kind, "size": f.size,
-                      "code_size": f.code_size, "est_funcs": f.est_funcs, "sha256": sha,
-                      "state": "queued", **({"managed": True} if f.managed else {})})
     man = new_manifest(slug)
     man.update({
         "version": MANIFEST_VERSION,
@@ -108,10 +98,28 @@ def project_create(ctx: ServerContext, path: str, name: str = "", option: str = 
                  "options": [{"key": o.key, "label": o.label, "files": len(o.files),
                               "code_bytes": o.code_size, "est_seconds": round(o.est_seconds)}
                              for o in scan.options]},
-        "selected_option": key, "add": _csv(add), "remove": _csv(remove), "files": files,
+        "selected_option": key, "add": _csv(add), "remove": _csv(remove),
     })
-    with manifest_lock(pp.manifest):
-        write_manifest(pp.manifest, man)
+    try:
+        pp.root.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=pp.root.parent, prefix=".airlock-create-") as tmp:
+            staged = project_paths(Path(tmp), slug, create=False).ensure()
+            files = []
+            for f in sorted(selected, key=lambda x: x.rel_path.lower()):
+                sha = artifact_from_scan(scan.root, f.rel_path, staged)
+                files.append({"path": f.rel_path, "group": f.group, "kind": f.kind, "size": f.size,
+                              "code_size": f.code_size, "est_funcs": f.est_funcs, "sha256": sha,
+                              "state": "queued", **({"managed": True} if f.managed else {})})
+            man["files"] = files
+            write_manifest(staged.manifest, man)
+            try:
+                staged.root.rename(pp.root)
+            except OSError:
+                if pp.root.exists():
+                    return f"error exists: project '{slug}' already exists at {pp.root}."
+                raise
+    except OSError as e:
+        return f"error create_failed: could not create project '{slug}': {e}"
     cfg = ctx.config
     deny = write_clean_deny_rules(
         pp, deny_dirs=[cfg.data_dir, scan.root], deny_files=[cfg.source] if cfg.source else [])

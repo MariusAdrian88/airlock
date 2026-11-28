@@ -1,6 +1,8 @@
 import hashlib
 import shutil
 import struct
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -62,6 +64,63 @@ def test_hash_and_copy(tmp_path):
     mtime = dest.stat().st_mtime_ns
     s2, dest2 = P.copy_artifact(f, pp)
     assert dest2 == dest and dest.stat().st_mtime_ns == mtime
+    assert not list(pp.artifacts.glob("*.part"))
+
+
+def test_artifact_hash_matches_copied_bytes(tmp_path, monkeypatch):
+    src = tmp_path / "source.bin"
+    src.write_bytes(b"before copy")
+    pp = P.project_paths(tmp_path, "project")
+    original_copyfile = shutil.copyfile
+
+    def copy_after_source_changes(source, destination):
+        src.write_bytes(b"during copy")
+        return original_copyfile(source, destination)
+
+    monkeypatch.setattr(shutil, "copyfile", copy_after_source_changes)
+    sha = P.artifact_from_scan(tmp_path, src.name, pp)
+    assert sha == hashlib.sha256(b"during copy").hexdigest()
+    assert (pp.artifacts / sha).read_bytes() == b"during copy"
+
+
+def test_concurrent_artifact_copies(tmp_path, monkeypatch):
+    src = tmp_path / "source.bin"
+    src.write_bytes(b"same bytes")
+    pp = P.project_paths(tmp_path, "project")
+    copying = threading.Barrier(2)
+    snapshots = iter((b"first snapshot", b"second snapshot"))
+
+    def concurrent_copyfile(source, destination):
+        Path(destination).write_bytes(next(snapshots))
+        copying.wait(timeout=5)
+        return destination
+
+    monkeypatch.setattr(shutil, "copyfile", concurrent_copyfile)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(lambda _: P.copy_artifact(src, pp), range(2)))
+    assert {dest.read_bytes() for _, dest in results} == {b"first snapshot", b"second snapshot"}
+    for sha, dest in results:
+        assert dest == pp.artifacts / sha
+        assert hashlib.sha256(dest.read_bytes()).hexdigest() == sha
+    assert not list(pp.artifacts.glob("*.part"))
+
+
+@pytest.mark.parametrize("from_bytes", [False, True])
+def test_reimport_reports_existing_corrupt_artifact(tmp_path, from_bytes):
+    data = b"original bytes"
+    src = tmp_path / "source.bin"
+    src.write_bytes(data)
+    pp = P.project_paths(tmp_path, "project")
+    sha = hashlib.sha256(data).hexdigest()
+    dest = pp.artifacts / sha
+    dest.write_bytes(b"wrong bytes from an old import")
+
+    with pytest.raises(OSError, match="does not match its SHA-256"):
+        if from_bytes:
+            P.store_artifact_bytes(data, pp)
+        else:
+            P.copy_artifact(src, pp, sha)
+    assert dest.read_bytes() == b"wrong bytes from an old import"
     assert not list(pp.artifacts.glob("*.part"))
 
 

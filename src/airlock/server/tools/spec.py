@@ -83,7 +83,7 @@ def spec_write(ctx: ServerContext, topic: str, title: str, body: str, sources: s
         with st.db:
             sp.record_approval(st, {"topic": topic, "version": ver, "body": body}, "via elicitation")
     if not created:
-        return f"spec {sid} {topic} v{ver} {status} unchanged: the text is the same as the latest version."
+        return f"spec {sid} {topic} v{ver} {status} unchanged: text, status and sources match the latest version."
     notes = "".join(f' (stored as observation: "{x.note}")' for x in srcs if x.note)
     return f"spec {sid} {topic} v{ver} {status}{notes}"
 
@@ -169,12 +169,12 @@ def spec_export(ctx: ServerContext, topic_prefix: str = "", format: str = "md") 
         return f"{n} published specs in {pp.specs}."
     st = ctx.indexer.store(pp.name)
     todo = None
-    if _needs_review(ctx):
-        todo = sp.approve(st, prefix, dry_run=True) + sp.unpublished_final(st, pp, prefix)
-        if todo and not elicit.ask(elicit.spec_message(
-                pp.name, todo, f"approve and publish {len(todo)} specs to the clean folder?"), todo):
-            return _review_error(pp)
     try:
+        if _needs_review(ctx):
+            todo = sp.approve(st, prefix, dry_run=True) + sp.unpublished_final(st, pp, prefix)
+            if todo and not elicit.ask(elicit.spec_message(
+                    pp.name, todo, f"approve and publish {len(todo)} specs to the clean folder?"), todo):
+                return _review_error(pp)
         final, skipped, gone, refused = sp.publish(st, pp, ctx.session.role, prefix, approved=todo)
     except sp.PublishConflict as e:
         return sp.err("publish_conflict", str(e))

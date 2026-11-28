@@ -261,6 +261,16 @@ def test_project_create_table_then_create_then_exists(tmp_path, fake_scan):
                              add="nope.dll").startswith("error bad_file:")
 
 
+def test_project_create_can_retry_after_artifact_copy_fails(tmp_path, fake_scan):
+    ctx = make_ctx(tmp_path)
+    core = fake_scan / "core.dll"
+    core.unlink()  # the file disappeared after the scan
+    out = pc.project_create(ctx, str(fake_scan), name="Retry", option="A")
+    assert out.startswith("error ") and "core.dll" in out
+    core.write_bytes(b"B" * 100)
+    assert pc.project_create(ctx, str(fake_scan), name="Retry", option="A").startswith("project Retry created")
+
+
 def test_project_create_enqueues_all_pe_files(tmp_path, fake_scan, monkeypatch):
     ctx = make_ctx(tmp_path)
     calls = []

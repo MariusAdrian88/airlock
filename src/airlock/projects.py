@@ -14,13 +14,15 @@ import threading
 import time
 import tomllib
 import zlib
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import json5
 import pefile
+
+from airlock.file_lock import acquire_file_lock
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
@@ -156,23 +158,9 @@ def write_manifest(path: Path, data: dict) -> None:
 @contextmanager
 def manifest_lock(path: Path):
     """Serialize a manifest read/modify/write across threads and processes."""
-    # Keep this file in place so every writer locks the same file, even after a crash.
-    with path.with_name(path.name + ".lock").open("a+b") as lock:
-        lock.seek(0)
-        if os.name == "nt":
-            import errno
-            import msvcrt
-            while True:
-                try:
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError as e:
-                    if e.errno != errno.EACCES:
-                        raise
-                    time.sleep(0.02)
-        else:
-            import fcntl
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    lock = acquire_file_lock(path.with_name(path.name + ".lock"))
+    assert lock is not None
+    with lock:
         yield
 
 
@@ -449,6 +437,14 @@ def ensure_codex_trust(clean: Path) -> str | None:
     if cfg is None:
         return None
     key = _codex_norm(clean.resolve())
+    target = cfg.resolve()
+    lock = acquire_file_lock(target.with_name(target.name + ".lock"))
+    assert lock is not None
+    with lock:
+        return _update_codex_trust(cfg, key)
+
+
+def _update_codex_trust(cfg: Path, key: str) -> str | None:
     contents = cfg.read_bytes() if cfg.exists() else b""
     try:
         text = contents.decode("utf-8-sig")
@@ -551,18 +547,63 @@ def hash_file(path: Path, chunk: int = 1 << 20) -> str:
     return h.hexdigest()
 
 
-def copy_artifact(
-    src: Path, project: ProjectPaths, sha256: str | None = None
-) -> tuple[str, Path]:
-    """Copy src to artifacts/<sha256>. Idempotent. Returns (sha256, artifact path)."""
-    sha = sha256 or hash_file(src)
+@contextmanager
+def _artifact_part(project: ProjectPaths):
     project.artifacts.mkdir(parents=True, exist_ok=True)
-    dest = project.artifacts / sha
-    if not dest.exists():
-        tmp = dest.with_name(dest.name + ".part")
-        shutil.copyfile(src, tmp)
+    tmp = project.artifacts / f"artifact.{os.getpid()}.{threading.get_ident()}.{next(_tmp_seq)}.part"
+    try:
+        yield tmp
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class ArtifactIntegrityError(OSError):
+    """A stored artifact's bytes disagree with its content address."""
+
+
+def _existing_artifact(dest: Path) -> bool:
+    try:
+        sha = hash_file(dest)
+    except FileNotFoundError:
+        return False
+    if sha != dest.name:
+        raise ArtifactIntegrityError(f"artifact '{dest}' does not match its SHA-256. Import the original into a new project")
+    return True
+
+
+def _publish_artifact(tmp: Path, dest: Path) -> None:
+    if _existing_artifact(dest):
+        return
+    try:
         tmp.replace(dest)
+    except PermissionError:
+        if not _existing_artifact(dest):
+            raise
+
+
+def copy_artifact(
+    src: Path, project: ProjectPaths, sha256: str | None = None, *,
+    validate: Callable[[Path], None] | None = None,
+) -> tuple[str, Path]:
+    """Store the copied bytes by digest. Accept sha256 for compatibility with earlier callers."""
+    with _artifact_part(project) as tmp:
+        shutil.copyfile(src, tmp)
+        if validate is not None:
+            validate(tmp)
+        sha = hash_file(tmp)
+        dest = project.artifacts / sha
+        _publish_artifact(tmp, dest)
     return sha, dest
+
+
+def store_artifact_bytes(data: bytes, project: ProjectPaths) -> str:
+    sha = hashlib.sha256(data).hexdigest()
+    dest = project.artifacts / sha
+    if not _existing_artifact(dest):
+        with _artifact_part(project) as tmp:
+            tmp.write_bytes(data)
+            _publish_artifact(tmp, dest)
+    return sha
 
 
 @dataclass(frozen=True)
@@ -757,23 +798,13 @@ def artifact_from_scan(root: Path, rel: str, project: "ProjectPaths") -> str:
     bundle entry (``host.exe!X.dll``) is cut out of the host and hashed by its own bytes."""
     sp = split_bundle_path(rel)
     if sp is None or (root / rel).is_file():
-        src = root / rel
-        sha = hash_file(src)
-        copy_artifact(src, project, sha)
+        sha, _ = copy_artifact(root / rel, project)
         return sha
     host = root / sp[0]
     entry = next((e for e in bundle_manifest(host) or [] if e.path == sp[1]), None)
     if entry is None:
         raise FileNotFoundError(rel)
-    data = read_bundle_entry(host, entry)
-    sha = hashlib.sha256(data).hexdigest()
-    project.artifacts.mkdir(parents=True, exist_ok=True)
-    dest = project.artifacts / sha
-    if not dest.exists():
-        tmp = dest.with_name(dest.name + ".part")
-        tmp.write_bytes(data)
-        tmp.replace(dest)
-    return sha
+    return store_artifact_bytes(read_bundle_entry(host, entry), project)
 
 
 FPC_VERSION_RE = re.compile(rb"FPC (\d+\.\d+\.\d+)[\w.\-]* \[\d{4}/\d\d/\d\d\] for \w+")

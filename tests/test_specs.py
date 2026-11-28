@@ -92,6 +92,17 @@ def test_write_versions_and_unchanged(dctx):
     assert len(prov) == 1 and prov[0]["address"] == 0x401000 and prov[0]["method"] == "decompile"
 
 
+def test_source_correction_versions_the_spec(dctx):
+    assert _w(dctx).endswith("v1 draft")
+    assert _w(dctx, sources="file_diff, app.exe!main").endswith("v2 draft")
+    assert "unchanged" in _w(dctx, sources="decompile:app.exe!0x401000, FILE_DIFF, file_diff")
+    st = dctx.indexer.store("proj")
+    rows = st.db.execute(
+        "SELECT s.version, p.method FROM spec s JOIN spec_provenance p ON p.spec_id=s.id "
+        "ORDER BY s.version, p.method").fetchall()
+    assert [tuple(row) for row in rows] == [(1, "decompile"), (2, "decompile"), (2, "file_diff")]
+
+
 def test_write_validation(dctx):
     assert _w(dctx, sources="").startswith("error sources_required:")
     assert _w(dctx, sources="app.exe!nosuchfn").startswith("error bad_source:")
@@ -220,6 +231,120 @@ def test_export_reserves_audit_summary_and_withdraws_legacy_spec(dctx):
     assert out.startswith("published 0 specs")
     assert sp.published(pp) == []
     assert (pp.specs / "audit-summary.md").read_text("utf-8").startswith("# Audit summary")
+
+
+@pytest.mark.parametrize("blocker", ["pending", "retained", "file", "directory"])
+def test_export_preflights_all_spec_destinations(dctx, blocker):
+    pp = _pp(dctx)
+    collision = pp.specs / "output.md"
+    prefix = ""
+    if blocker in ("pending", "retained"):
+        assert _w(dctx, topic="output", status="final").endswith("v1 final")
+        if blocker == "retained":
+            assert registry.call(dctx, "spec_export").startswith("published 1 specs")
+            prefix = "output.md/"
+    elif blocker == "file":
+        collision.write_text("Existing file.", "utf-8")
+    else:
+        collision.mkdir()
+        (collision / "detail.md").write_text("Existing file.", "utf-8")
+    assert _w(dctx, topic=f"{prefix}aaa", status="final").endswith("v1 final")
+    topic = "output" if blocker == "directory" else "output.md/detail"
+    assert _w(dctx, topic=topic, status="final").endswith("v1 final")
+    before = {p.relative_to(pp.specs): p.read_bytes() for p in pp.specs.rglob("*") if p.is_file()}
+
+    out = registry.call(dctx, "spec_export", topic_prefix=prefix)
+
+    assert out.startswith("error publish_conflict:") and "output.md" in out
+    assert {p.relative_to(pp.specs): p.read_bytes() for p in pp.specs.rglob("*") if p.is_file()} == before
+
+
+@pytest.mark.parametrize("contents", [
+    b"invalid JSON", b'{"other":[]}', b'{"specs":[null]}', b'{"specs":[{"topic":"keep"}]}',
+])
+def test_partial_export_preserves_corrupt_index(dctx, contents):
+    pp = _pp(dctx)
+    assert _w(dctx, topic="keep", status="final").endswith("v1 final")
+    assert registry.call(dctx, "spec_export").startswith("published 1 specs")
+    index = pp.specs / "specs.json"
+    index.write_bytes(contents)
+    assert _w(dctx, topic="new", status="final").endswith("v1 final")
+    before = (pp.specs / "keep.md").read_bytes()
+
+    out = registry.call(dctx, "spec_export", topic_prefix="new")
+
+    assert out.startswith("error publish_conflict:") and "specs.json" in out and "retry" in out
+    assert index.read_bytes() == contents
+    assert (pp.specs / "keep.md").read_bytes() == before
+    assert not (pp.specs / "new.md").exists()
+
+
+def test_withdrawal_cannot_remove_a_retained_destination(dctx):
+    pp = _pp(dctx)
+    assert _w(dctx, topic="keep", status="final").endswith("v1 final")
+    assert _w(dctx, topic="gone", status="final").endswith("v1 final")
+    assert registry.call(dctx, "spec_export").startswith("published 2 specs")
+    index = pp.specs / "specs.json"
+    entries = json.loads(index.read_bytes())
+    entries["specs"][0]["file"] = "keep.md"
+    index.write_text(json.dumps(entries), "utf-8")
+    before = (index.read_bytes(), (pp.specs / "keep.md").read_bytes())
+    assert _w(dctx, topic="gone", status="draft").endswith("v2 draft")
+
+    out = registry.call(dctx, "spec_export", topic_prefix="gone")
+
+    assert out.startswith("error publish_conflict:") and "keep.md" in out
+    assert (index.read_bytes(), (pp.specs / "keep.md").read_bytes()) == before
+
+
+def test_cli_approval_preserves_unreadable_index(dctx, monkeypatch, capsys):
+    from pathlib import Path
+
+    from airlock import config
+    from airlock.cli import main
+
+    pp = _pp(dctx)
+    assert _w(dctx, topic="keep", status="final").endswith("v1 final")
+    assert registry.call(dctx, "spec_export").startswith("published 1 specs")
+    index = pp.specs / "specs.json"
+    before = index.read_bytes(), (pp.specs / "keep.md").read_bytes()
+    assert _w(dctx, topic="new", status="reviewed").endswith("v1 reviewed")
+    monkeypatch.setattr(config, "load_config", lambda *_: dctx.config)
+    read_text = Path.read_text
+
+    def blocked(path, *args, **kwargs):
+        if path == index:
+            raise PermissionError("access denied")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", blocked)
+    assert main(["spec-approve", pp.name, "--prefix", "new", "--yes"]) == 2
+    assert "specs.json" in capsys.readouterr().err
+    assert (index.read_bytes(), (pp.specs / "keep.md").read_bytes()) == before
+    assert not (pp.specs / "new.md").exists()
+    assert "v1 | reviewed" in registry.call(dctx, "spec_list", topic_prefix="new")
+
+
+def test_cli_publish_conflict_keeps_exact_approvals(dctx, monkeypatch, capsys):
+    from airlock import config
+    from airlock.cli import main
+
+    pp = _pp(dctx)
+    for topic in ("output", "output.md/detail"):
+        assert _w(dctx, topic=topic, status="reviewed").endswith("v1 reviewed")
+    monkeypatch.setattr(config, "load_config", lambda *_: dctx.config)
+
+    assert main(["spec-approve", pp.name, "--yes"]) == 2
+
+    assert "output.md" in capsys.readouterr().err
+    assert not list(pp.specs.rglob("*"))
+    st = dctx.indexer.store("proj")
+    assert [tuple(r) for r in st.db.execute("SELECT topic,status FROM spec ORDER BY topic")] == [
+        ("output", "final"), ("output.md/detail", "final"),
+    ]
+    assert [r[0] for r in st.db.execute("SELECT detail FROM audit WHERE tool='spec_approve' ORDER BY id")] == [
+        "output v1", "output.md/detail v1",
+    ]
 
 
 @pytest.mark.parametrize("name", ["audit-summary.md", "specs.json"])

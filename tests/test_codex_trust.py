@@ -1,7 +1,10 @@
 """Codex trust for the clean folder (the user's Codex config, CODEX_HOME)."""
 import json
 import os
+import threading
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -18,6 +21,33 @@ def codex(tmp_path, monkeypatch):
 
 def _pp(tmp_path):
     return P.project_paths(tmp_path / "projects", "Demo", create=True)
+
+
+def test_concurrent_codex_trust_updates(tmp_path, codex, monkeypatch):
+    codex.write_bytes(b'model = "example"\n')
+    first_read = threading.Event()
+    second_read = threading.Event()
+    original_read_bytes = Path.read_bytes
+
+    def synchronize_reads(path):
+        contents = original_read_bytes(path)
+        if path == codex:
+            if first_read.is_set():
+                second_read.set()
+            else:
+                first_read.set()
+                second_read.wait(timeout=1)
+        return contents
+
+    monkeypatch.setattr(Path, "read_bytes", synchronize_reads)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        first = workers.submit(P.ensure_codex_trust, tmp_path / "first")
+        assert first_read.wait(timeout=5)
+        second = workers.submit(P.ensure_codex_trust, tmp_path / "second")
+        assert first.result(timeout=5) == second.result(timeout=5) == str(codex)
+    config_data = tomllib.loads(codex.read_text(encoding="utf-8"))
+    assert config_data["model"] == "example"
+    assert P.codex_trusted(tmp_path / "first") and P.codex_trusted(tmp_path / "second")
 
 
 def test_entry_added_once_with_codex_key_format(tmp_path, codex):

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
@@ -381,6 +384,98 @@ def test_cross_links_dll_first(tmp_path):
     foo = st.function_at(st.get_binary("lib.dll").id, 0x1000)
     assert {x.src_addr for x in st.cross_to_function(foo)} == {0x402000, 0x401300}
     assert "links out 2 in 0" in admin.index_status(ctx)
+
+
+def test_analysis_events_follow_the_running_projects_program(tmp_path):
+    ctx, entries = make_project(tmp_path, [("app.exe", "core", 1)])
+    ix, worker = ctx.indexer, ctx.worker
+    peer = ix.paths("other", create=True)
+    sha = entries[0]["sha256"]
+    (peer.artifacts / sha).write_bytes((ix.paths("proj").artifacts / sha).read_bytes())
+
+    worker.gate.clear()
+    try:
+        assert ix.enqueue("proj", entries) == ["app.exe"]
+        wait_for(lambda: states(ctx)["app.exe"] == "importing")
+        assert ix.enqueue("other", entries) == ["app.exe"]
+    finally:
+        worker.gate.set()
+
+    for project in ("proj", "other"):
+        store = ix.store(project)
+        binary = store.list_binaries()[0]
+        wait_for(lambda: ix.get_status(store, binary.id)[0] == "ready", secs=5)
+
+
+@pytest.mark.parametrize("state", ["importing", "finishing"])
+def test_second_indexer_leaves_a_live_job_with_its_owner(tmp_path, monkeypatch, state):
+    ctx, entries = make_project(tmp_path, [("app.exe", "core", 1)])
+    ix, worker = ctx.indexer, ctx.worker
+    peer = indexer.Indexer(ix.config, QueueWorker())
+
+    gate = worker.gate
+    if state == "finishing":
+        gate = threading.Event()
+        after_ready = ix._after_ready
+
+        def finish_later(job):
+            assert gate.wait(10), "gate never opened"
+            after_ready(job)
+
+        monkeypatch.setattr(ix, "_after_ready", finish_later)
+    gate.clear()
+    try:
+        assert ix.enqueue("proj", entries) == ["app.exe"]
+        wait_for(lambda: states(ctx)["app.exe"] == state)
+        store = peer.store("proj")
+        binary = store.list_binaries()[0]
+        assert peer.describe("proj", store, binary)[0] == state
+        assert peer.resume_project("proj") == 0
+        assert peer.enqueue("proj", entries) == []
+        assert peer.open_binary("proj", str(tmp_path / "srcprog" / "0_app.exe")).status == state
+        assert peer.worker.imported == []
+    finally:
+        gate.set()
+    idle(ctx)
+
+
+def test_interrupted_job_can_be_resumed_after_the_owner_exits(tmp_path):
+    ctx, _ = make_project(tmp_path, [("app.exe", "core", 1)])
+    ix = ctx.indexer
+    child = """
+import sys
+import threading
+from pathlib import Path
+from test_queue import QueueWorker, make_ctx, read_manifest
+
+ctx = make_ctx(Path(sys.argv[1]))
+worker = ctx.indexer.worker = QueueWorker()
+worker.gate.clear()
+worker.on_event(ctx.indexer._on_event)
+manifest = ctx.indexer.paths("proj").manifest
+ctx.indexer.enqueue("proj", read_manifest(manifest)["files"])
+threading.Event().wait(30)
+"""
+    # The Windows venv launcher delegates to the real Python process.
+    owner = subprocess.Popen([sys._base_executable, "-c", child, str(tmp_path)],
+                             cwd=Path(__file__).parent,
+                             env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    try:
+        wait_for(lambda: owner.poll() is not None or states(ctx)["app.exe"] == "importing", secs=10)
+        assert owner.poll() is None
+        store = ix.store("proj")
+        binary = store.list_binaries()[0]
+        assert ix.describe("proj", store, binary)[0] == "importing"
+        assert ix.resume_project("proj") == 0
+    finally:
+        owner.kill()
+        owner.wait(timeout=10)
+
+    assert ix.describe("proj", store, binary)[0] == "interrupted"
+    assert ix.resume_project("proj") == 1
+    wait_for(lambda: states(ctx)["app.exe"] == "ready")
+    idle(ctx)
+    assert ctx.worker.imported == ["app_exe"]
 
 
 def test_cross_links_exe_first_updates_earlier_program(tmp_path):

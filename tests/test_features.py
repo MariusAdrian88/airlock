@@ -7,6 +7,7 @@ import pytest
 
 from airlock.index import store as store_mod
 from airlock.index.store import Store
+from airlock.projects import ProjectPaths
 from airlock.server import features as fx
 
 
@@ -153,6 +154,21 @@ def test_runtime_binaries_excluded(st):
     assert not any(b == "msvcrt_rt.dll" for b, _ in entries(st, "file-io"))
     fx.derive(st, runtime_ids=set())
     assert ("msvcrt_rt.dll", "FUN_rt") in entries(st, "file-io")
+
+
+def test_same_name_runtime_does_not_hide_application_features(st, tmp_path):
+    app, lib, rt = build(st)
+    st.upsert_binary("cc" * 32, "lib.dll", pointer_size=4)
+    pp = ProjectPaths(tmp_path, "demo")
+    runtime = {"path": "vendor/lib.dll", "group": "runtime", "sha256": "cc" * 32}
+    manifest = {"files": [runtime, {"path": "own/lib.dll", "group": "core", "sha256": "bb" * 32}]}
+    fx.derive_project(pp, st, manifest)
+    assert ("lib.dll", "FUN_lr") in entries(st, "file-io")
+    assert ("lib.dll", "FUN_rt") not in entries(st, "file-io")
+    del runtime["sha256"]
+    assert fx.manifest_inputs(pp, st, manifest)[0] == set()
+    runtime["path"] = "legacy/APP.EXE"
+    assert fx.manifest_inputs(pp, st, manifest)[0] == {app}
 
 
 def test_data_format_feature_from_manifest_extensions(st):

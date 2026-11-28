@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,7 +31,7 @@ _GENERATED = ("specs.json", "audit-summary.md")
 
 
 class PublishConflict(Exception):
-    """A generated file is blocked by existing filesystem contents."""
+    """Publication cannot safely update the clean spec folder."""
 
 
 def now() -> str:
@@ -159,12 +160,21 @@ def audit(st: Store, role: str, tool: str, args: str, kind: str, detail: str) ->
 def write_spec(st: Store, role: str, topic: str, title: str, body: str, status: str,
                sources: list[Source]) -> tuple[int, int, bool]:
     """(id, version, created). An identical rewrite of the latest version creates nothing."""
+    provenance = list(dict.fromkeys(
+        (s.binary_id, s.function_id, s.address, f"{s.method}: {s.note}" if s.note else s.method)
+        for s in sources
+    ))
     with st.priority(), st.db:     # background writers (indexer, decompile pass) pause between transactions
+        if not st.db.in_transaction:
+            st.db.execute("BEGIN IMMEDIATE")  # reserve the next version before reading the latest revision
         last = st.db.execute("SELECT id, version, title, body, status FROM spec WHERE topic=? "
                              "ORDER BY version DESC LIMIT 1", (topic,)).fetchone()
         if last and (last["title"], last["body"], last["status"]) == (title, body, status):
-            audit(st, role, "spec_write", f"{topic}\n{body}", "unchanged", f"{topic} v{last['version']}")
-            return last["id"], last["version"], False
+            saved = st.db.execute("SELECT binary_id, function_id, address, method FROM spec_provenance "
+                                  "WHERE spec_id=?", (last["id"],))
+            if {tuple(r) for r in saved} == set(provenance):
+                audit(st, role, "spec_write", f"{topic}\n{body}", "unchanged", f"{topic} v{last['version']}")
+                return last["id"], last["version"], False
         ver = (last["version"] if last else 0) + 1
         ts = now()
         cur = st.db.execute("INSERT INTO spec(topic, title, body, status, version, author, created_at, "
@@ -173,8 +183,7 @@ def write_spec(st: Store, role: str, topic: str, title: str, body: str, status: 
         sid = cur.lastrowid
         st.db.executemany("INSERT INTO spec_provenance(spec_id, binary_id, function_id, address, method) "
                           "VALUES (?,?,?,?,?)",
-                          [(sid, s.binary_id, s.function_id, s.address,
-                           f"{s.method}: {s.note}" if s.note else s.method) for s in sources])
+                          [(sid, *source) for source in provenance])
         audit(st, role, "spec_write", f"{topic}\n{body}", "ok", f"{topic} v{ver} {status}")
         return sid, ver, True
 
@@ -200,16 +209,48 @@ def get_spec(st: Store, topic: str = "", sid: int = 0, version: int = 0) -> dict
 
 # -- published files (clean side) ------------------------------------------------------------
 
-def published(pp: ProjectPaths) -> list[dict]:
+def published(pp: ProjectPaths, *, strict: bool = False) -> list[dict]:
     """specs.json entries (topic, title, version, status, file); [] if none."""
+    path = pp.specs / "specs.json"
     try:
-        data = json.loads((pp.specs / "specs.json").read_text("utf-8-sig"))
-    except (OSError, ValueError):
+        if strict:
+            _check_destination(path, directory=False)
+        data = json.loads(path.read_text("utf-8-sig"))
+    except FileNotFoundError:
         return []
-    items = data.get("specs", []) if isinstance(data, dict) else data
-    if not isinstance(items, list):
+    except (OSError, ValueError) as e:
+        if strict:
+            raise PublishConflict(f"cannot read '{path}': {e}. Restore a readable spec index and retry") from e
         return []
-    return [i for i in items if isinstance(i, dict) and isinstance(i.get("topic"), str)]
+    items = data.get("specs") if isinstance(data, dict) else data
+    entries = []
+    if isinstance(items, list):
+        entries = [i for i in items if isinstance(i, dict) and isinstance(i.get("topic"), str)]
+    if strict and (not isinstance(items, list) or len(entries) != len(items)
+                   or len({e["topic"] for e in entries}) != len(entries)
+                   or any(not _valid_index_entry(e) for e in entries)):
+        raise PublishConflict(f"invalid spec index '{path}'. Repair or restore it and retry")
+    return entries
+
+
+def _valid_index_entry(entry: dict) -> bool:
+    topic = entry["topic"]
+    rel = entry.get("file")
+    if rel is None or rel == "":
+        rel = f"{topic}.md"
+    if not isinstance(rel, str) or not rel.endswith(".md"):
+        return False
+    for path in (topic, rel):
+        if not _TOPIC.fullmatch(path) or any(
+                seg.split(".")[0] in _RESERVED or seg.endswith(".") for seg in path.split("/")):
+            return False
+    # Older reserved topics are discarded during publication and may have incomplete metadata.
+    if _reserved_path(topic):
+        return True
+    version = entry.get("version")
+    return (isinstance(entry.get("title"), str) and isinstance(entry.get("status"), str)
+            and ((type(version) is int and version > 0)
+                 or (isinstance(version, str) and re.fullmatch(r"[1-9][0-9]*", version))))
 
 
 def read_published(pp: ProjectPaths, topic: str) -> tuple[dict, str] | None:
@@ -274,7 +315,7 @@ def record_approval(st: Store, full: dict, via: str = "") -> None:
 
 def unpublished_final(st: Store, pp: ProjectPaths, prefix: str = "") -> list[dict]:
     """Latest specs (with body) that are final but not published at that version."""
-    pub = {e["topic"]: e for e in published(pp)}
+    pub = {e["topic"]: e for e in published(pp, strict=True)}
     ranges, image = image_ranges(st), image_bytes(st)
     out = []
     for c in latest(st, prefix):
@@ -341,14 +382,42 @@ def publish(st: Store, pp: ProjectPaths, role: str, prefix: str,
             return _publish(st, pp, role, prefix, approved)
 
 
+def _check_destination(path: Path, *, directory: bool) -> None:
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise PublishConflict(f"cannot inspect '{path}': {e}") from e
+    valid = stat.S_ISDIR(mode) and not path.is_junction() if directory else stat.S_ISREG(mode)
+    if not valid:
+        expected = "a directory" if directory else "a generated file"
+        raise PublishConflict(f"'{path}' blocks {expected}, move or rename it and retry")
+
+
+def _check_destinations(root: Path, destinations: list[str]) -> None:
+    files: set[Path] = set()
+    directories: set[Path] = set()
+    for rel in destinations:
+        path = Path(rel)
+        if path in files:
+            raise PublishConflict(f"two published files share '{path}' and need distinct destinations")
+        files.add(path)
+        directories.update(parent for parent in path.parents if parent != Path("."))
+    for path in sorted(files & directories):
+        child = next(p for p in sorted(files) if path in p.parents)
+        raise PublishConflict(f"'{path}' is a spec file and also a directory required by '{child}'")
+    _check_destination(root, directory=True)
+    for path in sorted(directories, key=lambda p: (len(p.parts), p)):
+        _check_destination(root / path, directory=True)
+    for path in sorted(files):
+        _check_destination(root / path, directory=False)
+
+
 def _publish(st: Store, pp: ProjectPaths, role: str, prefix: str,
              approved: list[dict] | None) -> tuple[list[dict], int, int, list[str]]:
-    for name in _GENERATED:
-        path = pp.specs / name
-        if path.is_dir():
-            raise PublishConflict(f"'{path}' is a directory blocking a generated file, move or rename it and retry")
     cur = latest(st, prefix)
-    have = published(pp)
+    have = published(pp, strict=True)
     old = {e["topic"]: e for e in have if e["topic"].startswith(prefix) or _reserved_path(e["topic"])}
     keep = [e for e in have if e["topic"] not in old]
     accepted = {s["id"]: s for s in approved or []}
@@ -373,6 +442,14 @@ def _publish(st: Store, pp: ProjectPaths, role: str, prefix: str,
         final.append(full)
     skipped = len(cur) - len(final) - len(refused) - sum(e["topic"].startswith(prefix) for e in keep)
     new_topics = {s["topic"] for s in final}
+    gone = [e for t, e in old.items() if t not in new_topics]
+    to_remove = [e.get("file") or f"{e['topic']}.md" for e in gone if not _reserved_path(e["topic"])]
+    to_remove = [rel for rel in to_remove if rel not in _GENERATED]
+    destinations = [*_GENERATED, *(e.get("file") or f"{e['topic']}.md" for e in keep),
+                    *(f"{s['topic']}.md" for s in final)]
+    for path in sorted({Path(rel) for rel in to_remove} & {Path(rel) for rel in destinations}):
+        raise PublishConflict(f"'{path}' would be removed and kept. Repair the spec index and retry")
+    _check_destinations(pp.specs, destinations)
     pp.specs.mkdir(parents=True, exist_ok=True)
     entries = list(keep)
     for s in final:
@@ -380,11 +457,8 @@ def _publish(st: Store, pp: ProjectPaths, role: str, prefix: str,
         _atomic(pp.specs / rel, render_file(s))
         entries.append({"topic": s["topic"], "title": s["title"], "version": s["version"],
                         "status": s["status"], "file": rel})
-    gone = [e for t, e in old.items() if t not in new_topics]
-    for e in gone:
-        rel = str(e.get("file") or f"{e['topic']}.md")
-        if not _reserved_path(e["topic"]) and rel not in _GENERATED:
-            _remove(pp, rel)
+    for rel in to_remove:
+        _remove(pp, rel)
     entries.sort(key=lambda e: e["topic"])
     _atomic(pp.specs / "specs.json", json.dumps({"specs": entries}, indent=1, ensure_ascii=False) + "\n")
     for s in final:

@@ -70,16 +70,16 @@ def _cmd_spec_approve(args: argparse.Namespace) -> int:
         return 2
     prefix = args.prefix.strip()
     with Store(pp.index_db) as st:
-        todo = sp.approve(st, prefix, dry_run=True) + sp.unpublished_final(st, pp, prefix)
-        if not todo and not args.yes:
-            print("no reviewed specs to approve")
-            return 0
-        for s in todo:
-            print(f"=== {s['topic']} v{s['version']} | {s['title']}\n{s['body'].rstrip()}\n")
-        if not args.yes:
-            print(f"{len(todo)} specs read above. Run again with --yes to approve and publish them.")
-            return 1
         try:
+            todo = sp.approve(st, prefix, dry_run=True) + sp.unpublished_final(st, pp, prefix)
+            if not todo and not args.yes:
+                print("no reviewed specs to approve")
+                return 0
+            for s in todo:
+                print(f"=== {s['topic']} v{s['version']} | {s['title']}\n{s['body'].rstrip()}\n")
+            if not args.yes:
+                print(f"{len(todo)} specs read above. Run again with --yes to approve and publish them.")
+                return 1
             final, _, gone, refused = sp.publish(st, pp, "person", prefix, approved=todo)
         except sp.PublishConflict as e:
             print(f"airlock: {e}", file=sys.stderr)

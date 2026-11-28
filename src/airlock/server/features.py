@@ -45,7 +45,7 @@ DATA_FORMAT = "data-format:"
 MAX_DEPTH = 2
 MAX_FANIN = 40        # a function with more callers is a utility: its callers are not followed
 MAX_ENTRIES = 1500    # per feature; strong seeds first (strongest evidence), then callers by depth
-FEATURES_VERSION = 7  # 7: Qt seeds (slots of QAction / button / dialog signals, Qt library class prefixes); 6: Delphi DFM event handlers seed ui-menu / ui-dialog; 5: framework range / runtime message map entries no longer seed ui features; 4: ui-menu / ui-dialog seeds from message map handlers of menu items and dialog controls; 3: CRT underscore rule needs a known CRT name; meta key FEATURES_VERSION_META; a project derived by an older version is derived again on open
+FEATURES_VERSION = 8  # 8: exclude runtime binaries by digest; 7: Qt seeds; 6: Delphi DFM event handlers
 FEATURES_VERSION_META = "features_version"
 DROPPED_META = "feature_dropped"   # JSON {feature key: entry points cut by MAX_ENTRIES}
 MAX_EVIDENCE = 4
@@ -525,9 +525,16 @@ def manifest_inputs(pp: ProjectPaths, store: Store,
             return set(), []
     files = [f for f in man.get("files") or [] if isinstance(f, dict)]
     rt_sha = {f.get("sha256") for f in files if f.get("group") == "runtime" and f.get("sha256")}
-    rt_name = {PurePosixPath(str(f.get("path", "")).replace("\\", "/")).name.lower()
-               for f in files if f.get("group") == "runtime"}
-    runtime = {b.id for b in store.list_binaries() if b.sha256 in rt_sha or b.name.lower() in rt_name}
+    binaries = store.list_binaries()
+    runtime = {b.id for b in binaries if b.sha256 in rt_sha}
+    # Older manifests have no digest. A basename must identify one file on both sides.
+    if any(f.get("group") == "runtime" and not f.get("sha256") for f in files):
+        names = [PurePosixPath(str(f.get("path", "")).replace("\\", "/")).name.lower() for f in files]
+        manifest_counts = Counter(names)
+        index_counts = Counter(b.name.lower() for b in binaries)
+        legacy = {name for name, f in zip(names, files) if f.get("group") == "runtime"
+                  and not f.get("sha256") and manifest_counts[name] == 1 and index_counts[name] == 1}
+        runtime.update(b.id for b in binaries if b.name.lower() in legacy)
     exts: list[str] = []
     for f in files:
         if f.get("kind") == "data":

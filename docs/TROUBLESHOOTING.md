@@ -25,6 +25,7 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 | `no_project` | The named project does not exist. | Call `projects` and use a name from the list. |
 | `ambiguous_project` | Several projects exist and the call named none. | Name the project. |
 | `no_binaries` | The folder has no analysable executable. | Check the path. Use `add=` with files from `program_scan`. |
+| `create_failed` | Airlock could not copy the selected files or save the new project. | Check the file and operating-system error in the message. After correcting it, retry with the same project name. |
 | `no_binary` | The project has no binaries. | Add files with `program_add`. |
 | `bad_file` | A file in `add=` or `remove=` is not in the scan. | Use file names from `program_scan`. |
 | `bad_option` | The analysis option is not offered. | Use an option that `program_scan` lists. |
@@ -32,6 +33,7 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 | `no_manifest` | The project has no manifest (file list). | Create the project again with `project_create`. |
 | `no_source` | The program folder of the project is gone. | Restore the folder or move it back. |
 | `unsupported` | The file is not a Windows PE file. | Give a PE executable or DLL. |
+| `artifact_integrity` | A stored artifact's contents disagree with its SHA-256 filename. Its cached analysis may describe different bytes. | Preserve the existing project and import the original binary into a new project. |
 | `import_failed` | Ghidra could not import the file. The format or the language is not supported. | Check that the file is a valid PE file. See `worker.log`. |
 | `outside_project` | The path is outside the program folder and `dirty\work`. | Copy the file into the program folder. |
 | `not_ready` | No binary is analysed yet. | Wait. Call `index_status`. |
@@ -113,7 +115,7 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 | `bad_body` | The body is empty or too long. | Use a body that is 1 to the limit in characters. |
 | `bad_status` | The status is not `draft`, `reviewed` or `final`. | Use one of these. |
 | `bad_format` | `spec_export` knows the format `md` only. | Use `md`. |
-| `publish_conflict` | A directory in `clean/specs` occupies the path for the generated `specs.json` or `audit-summary.md` file. | Move or rename the directory shown in the error, then retry the export. |
+| `publish_conflict` | Publication paths conflict, or Airlock cannot read the existing publication index. | Resolve the file or topic conflict shown in the error. For a damaged `specs.json`, restore a valid index before retrying. |
 | `bad_source` | A source item is not in a valid form. | Use a form that the message lists. |
 | `sources_required` | `spec_write` needs sources. | Add `sources`. |
 | `spec_has_code` | The text has a code block or code. Specifications may not carry code. | Describe the behaviour in prose and tables. |
