@@ -307,7 +307,8 @@ plugins and data files), not a single file. Each project is one folder under
       index.sqlite         # derived index + agent notes + draft specs
       cache\               # ilspycmd output, extracted resources
       logs\
-  clean\                   # implementation side (project_open(name, "clean"))
+  clean\                   # implementation side (project_open(name, "clean")); the default place:
+                           #   the manifest key "clean_dir" (absolute path) puts it elsewhere, see below
     PROJECT.md             # clean map: purpose + published specs only
     specs\                 # published specs (.md + specs.json), nothing else from dirty
     .claude\settings.json  # deny rules for the sibling dirty folder; opencode.json and
@@ -321,6 +322,13 @@ plugins and data files), not a single file. Each project is one folder under
   A folder named `dirty` without the marker is not a project.
 - Nothing under `dirty\.airlock\` is ever committed to git. `clean\` can be a
   git repository of the new implementation.
+- The clean folder is `<root>\clean` unless the manifest has `"clean_dir"` (an absolute path; an
+  unreadable manifest or a relative value gives the default). Every path of the clean side
+  (`ProjectPaths.clean`, `specs`, deny rules, Codex trust, detection in `project_open`) follows it.
+  `project_create(clean=)` sets it at creation; the dirty tool `project_set_clean(path)` moves the folder: the
+  target is absolute and absent or empty, and neither inside nor around the project folder, the
+  program folder, the data folder or another project. It moves the folder, saves the key
+  (moved back if the manifest write fails), then rewrites the deny rules and the Codex trust for the new place.
 
 ### Project map and feature index
 
@@ -1287,7 +1295,8 @@ Implemented in `server/fileformat.py` (logic) and `server/tools/fileformat.py` (
 | Tool | Parameters | Returns |
 |---|---|---|
 | `program_scan` | `path` | light scan (§5.0): groups, options table with estimated analysis time per option, data files, recommendation. No Ghidra; allowed when unbound |
-| `project_create` | `path`, `name?`, `option` (`A`–`D`), `add?`, `remove?` | creates the project folder (§4), queues the selection and binds the session as dirty. Allowed only when unbound |
+| `project_create` | `path`, `name?`, `option` (`A`–`D`), `add?`, `remove?`, `clean?` | creates the project folder (§4), queues the selection and binds the session as dirty. Allowed only when unbound. `clean` is an absolute folder (absent or empty) for the clean side instead of `<root>\clean` |
+| `project_set_clean` | `path` | dirty only: moves the clean folder to `path` and saves it as `clean_dir` in the manifest (§4 Layout); the session stays dirty |
 | `program_add` | `option` or `files` | re-scan and queue more files of the same program |
 | `overview` | | the project map (§4 "Project map"): purpose, binaries, relations, features with coverage, knowledge, frontier; same content as `dirty\PROJECT.md` |
 | `project_describe` | `purpose` | sets the purpose paragraph of the map (dirty only) |

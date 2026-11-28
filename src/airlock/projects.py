@@ -58,7 +58,8 @@ MANIFEST_HEADER = (
 
 @dataclass(frozen=True)
 class ProjectPaths:
-    """<projects_root>/<name>/{airlock-project.jsonc, dirty/{.airlock/..., airlock_ghidra}, clean/specs}."""
+    """<projects_root>/<name>/{airlock-project.jsonc, dirty/{.airlock/..., airlock_ghidra}, clean/specs}.
+    The clean folder is ``<root>/clean`` unless the manifest key ``clean_dir`` (absolute path) names another."""
 
     root: Path
     name: str
@@ -72,8 +73,13 @@ class ProjectPaths:
         return self.root / "dirty"
 
     @property
-    def clean(self) -> Path:
+    def default_clean(self) -> Path:
         return self.root / "clean"
+
+    @property
+    def clean(self) -> Path:
+        """The clean folder: the manifest's ``clean_dir`` (absolute) when set, else ``<root>/clean``."""
+        return _manifest_clean_dir(self.manifest) or self.default_clean
 
     @property
     def data(self) -> Path:
@@ -109,6 +115,34 @@ class ProjectPaths:
         for d in (self.ghidra, self.artifacts, self.cache, self.logs, self.specs):
             d.mkdir(parents=True, exist_ok=True)
         return self
+
+
+_clean_dir_cache: dict[str, tuple[tuple[int, int, int], Path | None]] = {}
+
+
+def _manifest_clean_dir(manifest: Path) -> Path | None:
+    """The ``clean_dir`` key of the manifest (absolute path), None when absent, unreadable or not
+    absolute. Cached by the file's stat signature, so a ProjectPaths stays cheap and follows rewrites."""
+    key = str(manifest)
+    try:
+        st = os.stat(manifest)
+    except OSError:
+        return None
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    hit = _clean_dir_cache.get(key)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    value: Path | None = None
+    try:
+        raw = read_manifest(manifest).get("clean_dir")
+        if isinstance(raw, str) and raw.strip():
+            p = Path(raw.strip())
+            if p.is_absolute():
+                value = p
+    except (OSError, ValueError):
+        value = None
+    _clean_dir_cache[key] = (sig, value)
+    return value
 
 
 def read_manifest(path: Path) -> dict:

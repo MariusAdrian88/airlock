@@ -431,3 +431,147 @@ def test_workspace_order(tmp_path, monkeypatch):
     assert sess.workspace() == tmp_path / "env"
     monkeypatch.delenv("CLAUDE_PROJECT_DIR")
     assert sess.workspace() == Path.cwd()
+
+
+# -- project_set_clean: the clean folder is a manifest key ---------------------------------
+
+def _dirty_session(tmp_path):
+    server, ctx, pp = _server(tmp_path)
+    P.write_clean_deny_rules(pp)
+    ctx.session = roles.SessionState(roles.DIRTY, pp)
+    return server, ctx, pp
+
+
+def test_clean_folder_defaults_to_root_clean_and_bad_values_fall_back(tmp_path):
+    pp = make_project(tmp_path)
+    assert pp.clean == pp.root / "clean" and pp.specs == pp.clean / "specs"
+    for bad in ("rel/dir", 5, ""):
+        man = P.read_manifest(pp.manifest)
+        man["clean_dir"] = bad
+        P.write_manifest(pp.manifest, man)
+        assert pp.clean == pp.root / "clean"
+    pp.manifest.write_text("{ not json", "utf-8")
+    assert pp.clean == pp.root / "clean"
+
+
+def test_set_clean_moves_specs_and_rules_and_follows_in_detection(tmp_path, monkeypatch):
+    server, ctx, pp = _dirty_session(tmp_path)
+    old, new = pp.clean, tmp_path / "elsewhere" / "impl"
+    out = _call(server, "project_set_clean", {"path": str(new)})
+    assert out == f"clean folder of demo: {new.resolve()} (moved from {old})"
+    assert not old.exists() and (new / "specs" / "one.md").read_text() == "x"
+    assert P.read_manifest(pp.manifest)["clean_dir"] == str(new.resolve())
+    assert ctx.session.project.clean == new.resolve() and ctx.session.project.specs == new.resolve() / "specs"
+    cs = json.loads((new / ".claude" / "settings.json").read_text("utf-8"))
+    assert any(str(pp.dirty.resolve()).replace("\\", "/") in r for r in cs["permissions"]["deny"])
+    hook_args = cs["hooks"]["PreToolUse"][0]["hooks"][0]["args"]      # the guard derives its denies from these
+    assert str(pp.dirty.resolve()) in hook_args
+    assert P.deny_rules_current(pp, [ctx.config.data_dir], [])
+    assert _call(server, "project_set_clean", {"path": str(new)}) == f"clean folder of demo is already {new.resolve()}."
+    server2, ctx2, _ = _server(tmp_path)           # a fresh session on the same project
+    _at(monkeypatch, new / "src")
+    out = _call(server2, "project_open")
+    assert out.splitlines()[0] == f"detected: project demo, role clean (from {new / 'src'})"
+    assert ctx2.session.role == "clean" and "Specs: 1 published" in out
+    assert _call(server2, "projects") == "demo | specs 1"
+
+
+def test_set_clean_into_an_empty_folder_and_creates_when_old_is_missing(tmp_path):
+    server, ctx, pp = _dirty_session(tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert _call(server, "project_set_clean", {"path": str(empty)}).startswith("clean folder of demo:")
+    assert (empty / "specs" / "one.md").is_file()
+    shutil_rm = __import__("shutil").rmtree
+    shutil_rm(empty)
+    other = tmp_path / "other"
+    assert _call(server, "project_set_clean", {"path": str(other)}).startswith("clean folder of demo:")
+    assert other.is_dir() and pp.clean == other.resolve()
+
+
+def test_set_clean_refusals_change_nothing(tmp_path):
+    server, ctx, pp = _dirty_session(tmp_path)
+    src = tmp_path / "program"
+    src.mkdir()
+    man = P.read_manifest(pp.manifest)
+    man["source"]["path"] = str(src)
+    P.write_manifest(pp.manifest, man)
+    full = tmp_path / "full"
+    full.mkdir()
+    (full / "f.txt").write_text("1")
+    before = pp.manifest.read_bytes()
+    cases = {"rel/dir": "bad_path", str(pp.dirty / "x"): "overlaps", str(pp.root / "mine"): "overlaps",
+             str(src / "x"): "overlaps", str(tmp_path): "overlaps", str(pp.clean / "sub"): "overlaps",
+             str(ctx.config.data_dir / "c"): "overlaps", str(full): "not_empty",
+             str(tmp_path / "projects"): "overlaps", str(tmp_path / "projects" / "demo2" / "c"): None}
+    make_project(tmp_path / "projects", "demo2")
+    for path, code in cases.items():
+        if code is None:
+            continue
+        out = _call(server, "project_set_clean", {"path": path})
+        assert out.startswith(f"error {code}:") and "\n" not in out, (path, out)
+    out = _call(server, "project_set_clean", {"path": str(tmp_path / "projects" / "demo2" / "c")})
+    assert out.startswith("error overlaps:")
+    assert pp.manifest.read_bytes() == before and (pp.clean / "specs" / "one.md").is_file()
+
+
+def test_set_clean_is_dirty_only(tmp_path):
+    server, ctx, pp = _server(tmp_path)
+    args = {"path": str(tmp_path / "x")}
+    assert _call(server, "project_set_clean", args).startswith("error unbound:")
+    ctx.session = roles.SessionState(roles.CLEAN, pp)
+    assert _call(server, "project_set_clean", args).startswith("error wrong_role:")
+    assert not (tmp_path / "x").exists() and "clean_dir" not in P.read_manifest(pp.manifest)
+
+
+def test_project_create_with_clean_folder(tmp_path, fake_scan):
+    ctx = make_ctx(tmp_path)
+    bad = pc.project_create(ctx, str(fake_scan), name="cc", option="A", clean=str(fake_scan / "impl"))
+    assert bad.startswith("error overlaps:") and not (tmp_path / "projects" / "cc").exists()
+    want = tmp_path / "impl"
+    out = pc.project_create(ctx, str(fake_scan), name="cc", option="A", clean=str(want))
+    root = tmp_path / "projects" / "cc"
+    assert f"deny rules for the clean folder written in {want.resolve()}" in out
+    assert P.read_manifest(root / P.MANIFEST_NAME)["clean_dir"] == str(want.resolve())
+    assert (want / "specs").is_dir() and not (root / "clean").exists()
+    assert (want / ".claude" / "settings.json").is_file()
+
+
+def test_set_clean_back_to_the_default_drops_the_key(tmp_path):
+    server, ctx, pp = _dirty_session(tmp_path)
+    assert _call(server, "project_set_clean", {"path": str(tmp_path / "away")}).startswith("clean folder")
+    assert "clean_dir" in P.read_manifest(pp.manifest)
+    assert _call(server, "project_set_clean", {"path": str(pp.default_clean)}).startswith("clean folder")
+    assert "clean_dir" not in P.read_manifest(pp.manifest)
+    assert pp.clean == pp.default_clean and (pp.clean / "specs" / "one.md").is_file()
+    assert _call(server, "project_set_clean", {"path": str(pp.root / "other")}).startswith("error overlaps:")
+    assert _call(server, "project_set_clean", {"path": str(pp.dirty / "x")}).startswith("error overlaps:")
+
+
+def test_set_clean_rename_failure_changes_nothing(tmp_path, monkeypatch):
+    from airlock.server.tools import clean_dir as cd
+    server, ctx, pp = _dirty_session(tmp_path)
+    before = pp.manifest.read_bytes()
+    def deny(a, b):
+        raise PermissionError(13, "in use")
+    monkeypatch.setattr(cd.os, "rename", deny)
+    new = tmp_path / "away"
+    out = _call(server, "project_set_clean", {"path": str(new)})
+    assert out.startswith("error move_failed:") and "\n" not in out
+    assert (pp.clean / "specs" / "one.md").is_file() and not new.exists()
+    assert pp.manifest.read_bytes() == before
+
+
+def test_set_clean_copies_across_volumes(tmp_path, monkeypatch):
+    import errno
+    from airlock.server.tools import clean_dir as cd
+    server, ctx, pp = _dirty_session(tmp_path)
+    old = pp.clean
+    def exdev(a, b):
+        raise OSError(errno.EXDEV, "cross-device")
+    monkeypatch.setattr(cd.os, "rename", exdev)
+    new = tmp_path / "away"
+    out = _call(server, "project_set_clean", {"path": str(new)})
+    assert out.startswith("clean folder of demo:") and "not fully removed" not in out
+    assert (new / "specs" / "one.md").read_text() == "x" and not old.exists()
+    assert P.read_manifest(pp.manifest)["clean_dir"] == str(new.resolve())

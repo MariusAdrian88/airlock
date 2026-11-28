@@ -17,7 +17,7 @@ def test_only_implemented_configured_tools_are_listed(tmp_path):
     names = [t.name for t in tools]
     assert set(names) - {"function_map", "cluster_label", "path", "graph_export"} == {"project_info", "index_status", "open_binary", "list_binaries",
                           "outline", "search", "function", "xrefs", "callgraph", "strings",
-                          "program_scan", "project_create", "program_add", "projects", "project_open",
+                          "program_scan", "project_create", "project_set_clean", "program_add", "projects", "project_open",
                           "overview", "project_describe", "features", "feature", "feature_define",
                           "spec_write", "spec_read", "spec_list", "spec_export",
                           "rename", "retype", "comment", "annotate", "struct_define",

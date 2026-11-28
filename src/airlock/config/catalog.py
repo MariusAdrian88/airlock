@@ -52,6 +52,7 @@ CATALOG: dict[str, ToolInfo] = {
         *_set("admin", ["reindex", "frontier", "program_add", "function_map",
                        "cluster_label"]),
         *_set("admin", ["index_status", "program_scan", "project_create"], always_on=True),
+        *_set("admin", ["project_set_clean"]),
         # Role-aware: they redact their output in a clean session.
         *_set("admin", ["projects", "project_open", "project_info"],
               clean_safe=True, always_on=True),
@@ -116,6 +117,7 @@ TOOL_SUMMARIES: dict[str, str] = {
     "frontier": "Rank unnamed functions to reverse next by callers, strings, imports and UI links.",
     "program_scan": "Scan a program folder without Ghidra and recommend an analysis option.",
     "project_create": "Create a project folder for a program and queue its files.",
+    "project_set_clean": "Move the clean folder of the open project to another folder.",
     "program_add": "Queue more files of the project's program folder.",
     "function_map": "List the subsystem clusters or the functions of one cluster.",
     "cluster_label": "Name a subsystem cluster.",

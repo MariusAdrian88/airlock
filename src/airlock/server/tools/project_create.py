@@ -22,6 +22,7 @@ from airlock.server.indexer import IndexerError
 from airlock.server.registry import tool
 from airlock.server.estimate import priors
 from airlock.server.scan import render_scan, scan_program
+from airlock.server.tools.clean_dir import check_target, move_clean
 from airlock.server.tools.session import dirty_lines
 
 _MB = 1 << 20
@@ -60,7 +61,7 @@ def _remove_stale_staging(parent: Path) -> None:
 @tool("project_create", "Create a project folder for a program: scan it, pick an option "
                         "(A-D) from the table, and queue the chosen files for analysis.")
 def project_create(ctx: ServerContext, path: str, name: str = "", option: str = "",
-                   add: str = "", remove: str = "") -> str:
+                   add: str = "", remove: str = "", clean: str = "") -> str:
     if not name.strip():
         # TODO: ask the user through MCP elicitation when the client supports it.
         return "error need_name: the project name comes from the user."
@@ -108,6 +109,11 @@ def project_create(ctx: ServerContext, path: str, name: str = "", option: str = 
         return "error no_binaries: the selection has no executable."
     root_f = next((f for f in pes if f.rel_path == scan.root_exe), None) \
         or next((f for f in pes if not f.is_dll), pes[0])
+    clean_new = None
+    if clean.strip():
+        clean_new, err = check_target(ctx, pp, clean, scan.root)
+        if err:
+            return err
 
     man = new_manifest(slug)
     man.update({
@@ -142,9 +148,19 @@ def project_create(ctx: ServerContext, path: str, name: str = "", option: str = 
     except OSError as e:
         return f"error create_failed: could not create project '{slug}': {e}"
     cfg = ctx.config
-    deny = write_clean_deny_rules(
-        pp, deny_dirs=[cfg.data_dir, scan.root], deny_files=[cfg.source] if cfg.source else [])
-    deny_failed = [x for x in deny if x.startswith("deny rules not applied")]
+    clean_err = None
+    if clean_new is not None:
+        clean_err, deny_failed = move_clean(ctx, pp, clean_new)
+        if clean_err:
+            clean_err += f" The project was created with the default clean folder {pp.clean}."
+    else:
+        deny = write_clean_deny_rules(
+            pp, deny_dirs=[cfg.data_dir, scan.root], deny_files=[cfg.source] if cfg.source else [])
+        deny_failed = [x for x in deny if x.startswith("deny rules not applied")]
+    if clean_err:
+        deny_failed = [clean_err]
+        write_clean_deny_rules(
+            pp, deny_dirs=[cfg.data_dir, scan.root], deny_files=[cfg.source] if cfg.source else [])
 
     # Every selected PE file goes on the analysis queue (the indexer updates the manifest states).
     try:

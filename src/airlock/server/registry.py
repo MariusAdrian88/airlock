@@ -190,7 +190,7 @@ def bind(impl: ToolImpl, ctx: Any) -> Callable[..., Any]:
 def load_tool_modules() -> None:
     """Import every module that defines tools (each registers on import)."""
     from airlock.server.tools import (  # noqa: F401
-        admin, annotate, core, fmap, graphtools, map, project, project_create, queue, session, spec,
+        admin, annotate, clean_dir, core, fmap, graphtools, map, project, project_create, queue, session, spec,
     )
     from airlock.server.tools import resources  # noqa: F401
     from airlock.server.tools import fileformat as fileformat_tools  # noqa: F401

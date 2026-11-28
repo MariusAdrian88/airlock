@@ -24,6 +24,11 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 | Code | Cause | Fix |
 |---|---|---|
 | `need_name` | `project_create` got no name. | Ask the user for a project name. |
+| `bad_path` | `project_set_clean` or `project_create(clean=)` got a path that is empty, relative, or an existing file. | Give an absolute folder path. |
+| `not_empty` | The new clean folder exists and holds files. | Choose an empty or new folder. |
+| `overlaps` | The new clean folder is inside or around the project folder, the program folder, the airlock data folder, the projects folder or another project. | Choose a folder outside all of them. |
+| `move_failed` | The clean folder could not be moved (a client or editor holds it open, or the disk refused). Nothing changed. | Close what uses the folder and repeat. |
+| `manifest_failed` | The project manifest could not be read or saved after the move. The message says where the folder is. | Fix the file error in the message and repeat. |
 | `exists` | A project or a variable with this name exists already. | Use another name, or open the project. |
 | `no_project` | The named project does not exist. | Call `projects` and use a name from the list. |
 | `ambiguous_project` | Several projects exist and the call named none. | Name the project. |
