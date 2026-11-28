@@ -145,3 +145,14 @@ def test_doctor_warns_and_fix_trusts(tmp_path, monkeypatch):
     checks.clear()
     doctor._codex_trust_checks(cfg, False, checks.append)
     assert checks == []
+
+
+@pytest.fixture(scope="module")
+def _module_codex_home():
+    return os.environ.get("CODEX_HOME")
+
+
+def test_module_fixture_sees_isolated_codex_home(_module_codex_home):
+    assert _module_codex_home
+    assert Path(_module_codex_home) != Path.home() / ".codex"
+    assert not Path(_module_codex_home).exists()

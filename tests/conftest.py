@@ -68,7 +68,13 @@ def xbin_dir(request: pytest.FixtureRequest) -> str:
     return path
 
 
-@pytest.fixture(autouse=True)
-def _isolated_codex_home(tmp_path_factory, monkeypatch):
-    """Never let a test write into the user's real Codex config (project trust entries)."""
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path_factory.mktemp("codex_home_unused") / "none"))
+@pytest.fixture(scope="session", autouse=True)
+def _isolated_codex_home(tmp_path_factory):
+    """Never let a test write into the user's real Codex config (project trust entries).
+
+    Session scope so module/session fixtures are covered too. The folder does not exist,
+    so ``codex_user_config()`` returns None and nothing is written.
+    """
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("CODEX_HOME", str(tmp_path_factory.mktemp("codex_home_unused") / "none"))
+        yield
