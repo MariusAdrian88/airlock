@@ -372,3 +372,62 @@ def test_project_create_removes_only_stale_staging_folders(tmp_path, fake_scan):
     os.utime(old, (past, past))
     assert pc.project_create(ctx, str(fake_scan), name="Stage", option="A").startswith("project Stage created")
     assert not old.exists() and new.exists()
+
+
+# -- project_open detects project and role from the client folder ----------------------
+
+def _at(monkeypatch, path):
+    from airlock.server.tools import session as sess
+    monkeypatch.setattr(sess, "workspace", lambda: Path(path))
+
+
+def test_open_detects_clean_and_dirty_folder(tmp_path, monkeypatch):
+    server, ctx, pp = _server(tmp_path)
+    _at(monkeypatch, pp.clean / "src")
+    out = _call(server, "project_open")
+    assert out.splitlines()[0] == f"detected: project demo, role clean (from {pp.clean / 'src'})"
+    assert ctx.session.role == "clean" and str(pp.dirty) not in out and "app.exe" not in out
+    server, ctx, pp = _server(tmp_path / "b")
+    _at(monkeypatch, pp.root)
+    out = _call(server, "project_open")
+    assert out.startswith("detected: project demo, role dirty") and ctx.session.role == "dirty"
+
+
+def test_open_outside_lists_projects(tmp_path, monkeypatch):
+    server, ctx, _ = _server(tmp_path)
+    _at(monkeypatch, tmp_path / "elsewhere")
+    out = _call(server, "project_open")
+    assert out.startswith("error need_name:") and out.endswith("projects: demo.") and "\n" not in out
+    assert _call(server, "project_open", {"name": "demo"}).startswith("error need_role:")
+    assert ctx.session.role == "unbound"
+    assert _call(server, "project_open", {"name": "demo", "role": "dirty"}).startswith("session dirty")
+
+
+def test_open_dirty_from_clean_folder_refused(tmp_path, monkeypatch):
+    server, ctx, pp = _server(tmp_path)
+    make_project(tmp_path / "projects", "other")
+    _at(monkeypatch, pp.clean)
+    for args in ({"role": "dirty"}, {"name": "demo", "role": "dirty"}, {"name": "other", "role": "dirty"}):
+        out = _call(server, "project_open", args)
+        assert out.startswith("error wrong_folder:") and "\n" not in out, out
+    assert ctx.session.role == "unbound"
+
+
+def test_open_clean_from_dirty_folder_allowed(tmp_path, monkeypatch):
+    server, ctx, pp = _server(tmp_path)
+    _at(monkeypatch, pp.dirty)
+    out = _call(server, "project_open", {"role": "clean"})
+    assert out.splitlines()[0] == "detected: project demo, role clean" and str(pp.dirty) not in out
+    assert ctx.session.role == "clean"
+
+
+def test_workspace_order(tmp_path, monkeypatch):
+    from airlock.server import elicit
+    from airlock.server.tools import session as sess
+    monkeypatch.setattr(elicit, "client_roots", lambda timeout=2.0: ["http://x/y", (tmp_path / "r").as_uri()])
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(tmp_path / "env"))
+    assert sess.workspace() == tmp_path / "r"
+    monkeypatch.setattr(elicit, "client_roots", lambda timeout=2.0: [])
+    assert sess.workspace() == tmp_path / "env"
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR")
+    assert sess.workspace() == Path.cwd()

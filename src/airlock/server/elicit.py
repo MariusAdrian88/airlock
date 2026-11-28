@@ -62,6 +62,25 @@ class Elicitor:
         v = getattr(self.mcp_ctx, "protocol_version", None)
         return isinstance(v, str) and is_version_at_least(v, "2026-07-28")
 
+    def roots(self, timeout: float = 2.0) -> list[str]:
+        """URIs of the client's MCP roots; any failure (no capability, 2026-07-28 era, timeout) is none."""
+        if self.modern():
+            return []
+        try:
+            caps = self.mcp_ctx.session.client_capabilities
+            if caps is None or getattr(caps, "roots", None) is None:
+                return []
+
+            async def fetch() -> list[str]:
+                with anyio.fail_after(timeout):
+                    res = await self.mcp_ctx.session.list_roots()
+                return [str(r.uri) for r in res.roots]
+
+            return anyio.from_thread.run(fetch)
+        except Exception as e:  # noqa: BLE001  no roots is a normal answer
+            log.info("roots not available: %s", e)
+            return []
+
     def ask(self, message: str, bind: Any = None) -> bool:
         """True only when the user accepted with ``approve`` set. Any failure is a no.
 
@@ -100,6 +119,11 @@ ELICITOR: contextvars.ContextVar[Elicitor | None] = contextvars.ContextVar("airl
 def available() -> bool:
     e = ELICITOR.get()
     return e is not None and e.available()
+
+
+def client_roots(timeout: float = 2.0) -> list[str]:
+    e = ELICITOR.get()
+    return e.roots(timeout) if e is not None else []
 
 
 def ask(message: str, bind: Any = None) -> bool:

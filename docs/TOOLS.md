@@ -154,5 +154,5 @@ Projects, queue, subsystem map and status.
 | `program_scan` | no | no | yes | Scan a program folder without Ghidra and recommend an analysis option. |
 | `project_create` | no | no | yes | Create a project folder for a program and queue its files. |
 | `projects` | yes | no | yes | List the projects. |
-| `project_open` | yes | no | yes | Bind the session to a project as dirty or clean. |
+| `project_open` | yes | no | yes | Bind the session to a project as dirty or clean; name and role default to the client folder. |
 | `project_info` | yes | no | yes | Show the session role, project, version and enabled tools. |

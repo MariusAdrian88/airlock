@@ -120,7 +120,7 @@ TOOL_SUMMARIES: dict[str, str] = {
     "function_map": "List the subsystem clusters or the functions of one cluster.",
     "cluster_label": "Name a subsystem cluster.",
     "projects": "List the projects.",
-    "project_open": "Bind the session to a project as dirty or clean.",
+    "project_open": "Bind the session to a project as dirty or clean; name and role default to the client folder.",
     "project_info": "Show the session role, project, version and enabled tools.",
 }
 

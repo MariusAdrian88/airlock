@@ -8,7 +8,10 @@ Log files are in `%LOCALAPPDATA%\airlock\logs`. Worker problems are in `worker.l
 
 | Code | Cause | Fix |
 |---|---|---|
-| `unbound` | The session has no project. | Call `projects`, then `project_open` with a name and a role. |
+| `unbound` | The session has no project. | Call `project_open`; it takes the project and role from the client folder, or call `projects` and give a name and a role. |
+| `need_name` | `project_open` got no name and the client folder is in no project folder. The error lists the projects. | Name the project, or start the client in the project folder. |
+| `need_role` | `project_open` got no role and the client folder does not tell it. | Say `dirty` or `clean`, or start the client in `clean` (clean) or in the project folder (dirty). |
+| `wrong_folder` | A dirty session was asked while the client runs in a `clean` folder. | Start the client outside clean folders for a dirty session. |
 | `bad_role` | The role is not `dirty` or `clean`. | Use `dirty` or `clean`. |
 | `role_locked` | The session has a role already. The role cannot change in a session. | Start a new session for the other role. |
 | `wrong_role` | The tool is not allowed for this role or this server profile. A clean session has no code tools. | Use a dirty session, or use a spec tool. |

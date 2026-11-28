@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
+
 from airlock.projects import ProjectPaths, count_specs, find_project, list_projects, summarize
-from airlock.server import projectmap, roles
+from airlock.server import elicit, projectmap, roles
 from airlock.server.budget import fit_lines
 from airlock.server.context import ServerContext
 from airlock.server.registry import tool
@@ -95,21 +100,87 @@ def projects(ctx: ServerContext) -> str:
     return "\n".join(out)
 
 
+def workspace() -> Path | None:
+    """The folder the client runs in: first MCP root (file URI), else CLAUDE_PROJECT_DIR, else the cwd."""
+    for uri in elicit.client_roots():
+        u = urlparse(uri)
+        if u.scheme == "file":
+            path = url2pathname(unquote(u.path))
+            if u.netloc and u.netloc != "localhost":
+                path = f"//{u.netloc}{unquote(u.path)}"
+            return Path(path)
+    env = os.environ.get("CLAUDE_PROJECT_DIR", "").strip()
+    return Path(env) if env else Path.cwd()
+
+
+def _key(p: Path) -> Path:
+    try:
+        p = p.resolve()
+    except OSError:
+        p = p.absolute()
+    return Path(os.path.normcase(str(p)))
+
+
+def _inside(p: Path, base: Path) -> bool:
+    return p == base or base in p.parents
+
+
+def detect(ctx: ServerContext, ws: Path | None) -> tuple[ProjectPaths, str] | None:
+    """(project, role) for a workspace in a clean folder (clean) or elsewhere in a project (dirty)."""
+    if ws is None:
+        return None
+    w = _key(ws)
+    root = ctx.config.projects_root
+    for n in list_projects(root):
+        pp = find_project(root, n)
+        if pp is None:
+            continue
+        if _inside(w, _key(pp.clean)):
+            return pp, roles.CLEAN
+        if _inside(w, _key(pp.root)):
+            return pp, roles.DIRTY
+    return None
+
+
 @tool("project_open", "Bind this session to a project as dirty (analysis) or clean "
-                      "(implementation); it cannot be changed afterwards.")
-def project_open(ctx: ServerContext, name: str, role: str) -> str:
+                      "(implementation), name and role default to the client folder; it cannot be "
+                      "changed afterwards.")
+def project_open(ctx: ServerContext, name: str = "", role: str = "") -> str:
     role = role.strip().lower()
-    if role not in (roles.DIRTY, roles.CLEAN):
+    name = name.strip()
+    if role and role not in (roles.DIRTY, roles.CLEAN):
         return f"error bad_role: role '{role}' is not dirty or clean."
     if ctx.session.role != roles.UNBOUND:
         return roles.role_locked(ctx.session)
-    pp = find_project(ctx.config.projects_root, name)
-    if pp is None:
-        return (f"error not_found: no project '{name}' "
-                f"(have: {', '.join(list_projects(ctx.config.projects_root)) or 'none'}).")
+    root = ctx.config.projects_root
+    ws = workspace()
+    det = detect(ctx, ws)
+    from_name = from_role = False
+    if name:
+        pp = find_project(root, name)
+        if pp is None:
+            return (f"error not_found: no project '{name}' "
+                    f"(have: {', '.join(list_projects(root)) or 'none'}).")
+    elif det is not None:
+        pp, from_name = det[0], True
+    else:
+        names = list_projects(root)
+        return (f"error need_name: the client folder {ws} is in no project folder. "
+                f"projects: {', '.join(names) if names else 'none'}.")
+    if not role:
+        if det is None or det[0].name != pp.name:
+            here = (f"the client folder {ws} is in no project folder" if det is None
+                    else f"the client folder is in a folder of project {det[0].name}")
+            return f"error need_role: role is dirty or clean; {here}."
+        role, from_role = det[1], True
+    if role == roles.DIRTY and det is not None and det[1] == roles.CLEAN:
+        return (f"error wrong_folder: the client runs in the clean folder {ws}; "
+                "a dirty session needs a client started outside clean folders.")
     err = ctx.bind_session(role, pp)
     if err:
         return err
-    if role == roles.CLEAN:
-        return clean_open_text(ctx, pp)
-    return dirty_open_text(ctx, pp)
+    out = clean_open_text(ctx, pp) if role == roles.CLEAN else dirty_open_text(ctx, pp)
+    if from_name or from_role:
+        where = f" (from {ws})" if det is not None and det[1] == roles.CLEAN else ""
+        out = f"detected: project {pp.name}, role {role}{where}\n" + out
+    return out
